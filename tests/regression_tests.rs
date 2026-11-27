@@ -114,28 +114,31 @@ fn invariant_timeout_reports_failure_instead_of_hanging() {
 /// false, and execute live assertions against the operator's infrastructure.
 #[test]
 fn mcp_string_dry_run_flag_is_honoured() {
-    let vault = vault_with(
-        "40-Systems",
-        "Side.md",
-        "---\ntitle: Side\ndate: 2026-09-21\ntype: system\nsummary: s\nstatus: live\n---\n# Side\n\n```bash:verify\ntouch /tmp/akatsuki-dry-run-leak\n```\n",
-    );
-    let _ = fs::remove_file("/tmp/akatsuki-dry-run-leak");
+    let dir = tempdir().unwrap();
+    let leak_path = dir.path().join("dry-run-leak");
+    let systems = dir.path().join("40-Systems");
+    fs::create_dir_all(&systems).unwrap();
+    fs::write(
+        systems.join("Side.md"),
+        format!(
+            "---\ntitle: Side\ndate: 2026-09-21\ntype: system\nsummary: s\nstatus: live\n---\n# Side\n\n```bash:verify\ntouch '{}'\n```\n",
+            leak_path.display()
+        ),
+    )
+    .unwrap();
 
     let request = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"akatsuki_test","arguments":{"note":"Side","dry_run":"true"}}}"#;
 
     let mut cmd = Command::cargo_bin("akatsuki").unwrap();
     cmd.arg("--vault")
-        .arg(vault.path())
+        .arg(dir.path())
         .arg("mcp")
         .write_stdin(format!("{}\n", request))
         .assert()
         .success()
         .stdout(predicate::str::contains("[DRY-RUN - not executed]"));
 
-    assert!(
-        !std::path::Path::new("/tmp/akatsuki-dry-run-leak").exists(),
-        "dry run executed the assertion"
-    );
+    assert!(!leak_path.exists(), "dry run executed the assertion");
 }
 
 /// A message without an id is a JSON-RPC notification: replying to it violates the
@@ -1119,4 +1122,151 @@ fn parse_wikilinks_ignores_code_fences() {
     let body = "# Example\n\n```markdown\nHere is an example link: [[PhantomDep]]\n```\n\nHere is a real link: [[RealDep]].";
     let links = akatsuki::index::parse_wikilinks(body);
     assert_eq!(links, vec!["RealDep".to_string()]);
+}
+
+/// MCP large outputs (`list_notes`, `query`, `services`, `map`) must stay <= 3800B
+/// AND preserve 100% valid JSON rather than slicing mid-JSON.
+#[test]
+fn mcp_large_json_tools_stay_valid_under_spill_ceiling() {
+    let dir_handle = tempdir().unwrap();
+    let projects = dir_handle.path().join("20-Projects");
+    fs::create_dir_all(&projects).unwrap();
+    for i in 0..18 {
+        let name = format!("ServiceNode{i:03}");
+        fs::write(
+            projects.join(format!("{name}.md")),
+            format!(
+                "---\ntitle: {name} Architecture Specification\ndate: 2026-11-17\ntype: project\nsummary: Detailed architectural specification number {i:03} for bounded JSON serialization testing across projects, notes listings, and SQL query payloads without overflowing the MCP host ceiling or splitting UTF-8 JSON mid-key or mid-object.\ntags: [test, svc]\nstatus: live\n---\n# {name}\n"
+            ),
+        )
+        .unwrap();
+    }
+    run(dir_handle.path(), &["reconcile"]).success();
+
+    for (id, tool, args) in [
+        (1, "akatsuki_list_notes", serde_json::json!({})),
+        (2, "akatsuki_projects", serde_json::json!({})),
+        (
+            3,
+            "akatsuki_query",
+            serde_json::json!({"sql": "SELECT rel_path, title, summary FROM entities"}),
+        ),
+    ] {
+        let req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": tool, "arguments": args }
+        });
+        let assert = Command::cargo_bin("akatsuki")
+            .unwrap()
+            .arg("--vault")
+            .arg(dir_handle.path())
+            .arg("mcp")
+            .write_stdin(format!("{req}\n"))
+            .assert()
+            .success();
+        let stdout = String::from_utf8(assert.get_output().stdout.clone()).unwrap();
+        let rpc: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+        let text = rpc["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.len() <= akatsuki::constants::MCP_SPILL_CEILING_BYTES,
+            "{tool} exceeded 3800B ceiling: {} bytes",
+            text.len()
+        );
+        let parsed: serde_json::Value = serde_json::from_str(text)
+            .unwrap_or_else(|e| panic!("{tool} emitted invalid JSON after capping: {e}\n{text}"));
+        assert_eq!(parsed["truncated"], serde_json::json!(true));
+    }
+}
+
+/// JSON-RPC validation rejects empty objects (`-32600`), decodes percent-encoded
+/// resource URIs, and returns `-32002` when a resource does not exist.
+#[test]
+fn mcp_envelope_validation_and_resource_uris() {
+    let vault = vault_with(
+        "40-Systems",
+        "My Note.md",
+        "---\ntitle: My Note\ndate: 2026-11-17\ntype: system\nsummary: s\ntags: [sys]\n---\n# My Note\nHello decoded.\n",
+    );
+    let stdin_payload = concat!(
+        "{}\n",
+        r#"{"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"akatsuki://My%20Note"}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"akatsuki://MissingNote"}}"#,
+        "\n",
+    );
+    let assert = Command::cargo_bin("akatsuki")
+        .unwrap()
+        .arg("--vault")
+        .arg(vault.path())
+        .arg("mcp")
+        .write_stdin(stdin_payload)
+        .assert()
+        .success();
+    let stdout = String::from_utf8(assert.get_output().stdout.clone()).unwrap();
+    let lines: Vec<serde_json::Value> = stdout
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[0]["error"]["code"], serde_json::json!(-32600));
+    assert_eq!(lines[1]["id"], serde_json::json!(2));
+    assert!(lines[1]["result"]["contents"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("Hello decoded."));
+    assert_eq!(lines[2]["id"], serde_json::json!(3));
+    assert_eq!(lines[2]["error"]["code"], serde_json::json!(-32002));
+}
+
+/// Scalar parser must preserve quoted multi-part strings & single-token `[TODO]`,
+/// and `append` must reject backslash/tilde/root prefixes before fallback create.
+#[test]
+fn mutations_scalar_and_path_boundary_invariants() {
+    let vault = vault_with(
+        "40-Systems",
+        "ScalarTest.md",
+        "---\ntitle: ScalarTest\ndate: 2026-11-17\ntype: system\nsummary: init\ntags: [sys]\n---\n# ScalarTest\n",
+    );
+    assert!(akatsuki::mutations::append_section_in_note(
+        vault.path(),
+        "\\etc\\passwd",
+        "Notes",
+        "bad"
+    )
+    .is_err());
+    akatsuki::mutations::set_note_property(vault.path(), "ScalarTest", "summary", "[TODO]")
+        .unwrap();
+    akatsuki::mutations::set_note_property(vault.path(), "ScalarTest", "title", r#""a" or "b""#)
+        .unwrap();
+    let v_summary = akatsuki::search::get_keypath(vault.path(), "ScalarTest.summary").unwrap();
+    assert_eq!(v_summary, serde_json::json!("[TODO]"));
+    let v_title = akatsuki::search::get_keypath(vault.path(), "ScalarTest.title").unwrap();
+    assert_eq!(v_title, serde_json::json!(r#""a" or "b""#));
+}
+
+/// Linking `[[Services-Catalog]]` must not leak unrelated catalog services into `boundary_sinks`.
+#[test]
+fn blast_radius_scopes_catalog_sinks_per_service() {
+    let dir_handle = tempdir().unwrap();
+    let systems = dir_handle.path().join("40-Systems");
+    fs::create_dir_all(&systems).unwrap();
+    fs::write(
+        systems.join("Services-Catalog.md"),
+        "---\ntitle: Services Catalog\ndate: 2026-11-17\ntype: system\nsummary: Catalog\ntags: [sys]\n---\n# Services\n| Service | Container | Ports | Replicas | Host | Role |\n|---|---|---|---|---|---|\n| unrelated-svc | c1 | 9999:9999 | 1 | armagedon | Other |\n",
+    )
+    .unwrap();
+    fs::write(
+        systems.join("CallerNote.md"),
+        "---\ntitle: CallerNote\ndate: 2026-11-17\ntype: system\nsummary: Calls catalog\ntags: [sys]\nrelations:\n  depends_on:\n    - \"[[40-Systems/Services-Catalog]]\"\n---\n# CallerNote\nUses [[40-Systems/Services-Catalog]].\n",
+    )
+    .unwrap();
+    run(dir_handle.path(), &["reconcile"]).success();
+    let blast = akatsuki::graph::calculate_blast_radius(dir_handle.path(), "CallerNote").unwrap();
+    assert!(
+        blast.boundary_sinks.is_empty(),
+        "CallerNote should not inherit unrelated catalog services: {:?}",
+        blast.boundary_sinks
+    );
 }

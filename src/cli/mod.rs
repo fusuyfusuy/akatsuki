@@ -2,6 +2,7 @@
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use std::fmt;
 use std::path::PathBuf;
 
 use crate::constants::{CLI_DEFAULT_LIMIT, VERSION};
@@ -12,12 +13,56 @@ use crate::mutations::{
 };
 use crate::search::{
     execute_sql_query, format_hits_compact, get_keypath, list_notes, list_projects, list_services,
-    search_vault,
+    search_vault_with_notice,
 };
 use crate::storage::{
     extract_section, extract_toc, read_note_utf8, resolve_note_file_unique, resolve_vault_path,
 };
-use crate::verify::{lint_vault, reconcile_vault, run_verification_tests, verify_links};
+use crate::verify::{
+    lint_vault, reconcile_vault, run_verification_tests, verify_links, TestReport,
+};
+
+/// Sentinel returned after `lint`/`verify`/`test` has already rendered its
+/// failure report, so `main` exits 1 via RAII unwind without re-printing errors.
+#[derive(Debug)]
+pub struct ReportedFailure;
+
+impl fmt::Display for ReportedFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("verification check failed")
+    }
+}
+
+impl std::error::Error for ReportedFailure {}
+
+fn print_test_report(rep: &TestReport, dry_run: bool) {
+    if dry_run {
+        println!(
+            "Dry-run: {} assertion(s) discovered, none executed",
+            rep.total
+        );
+    } else {
+        println!(
+            "Ran {} verification assertion(s): {} PASSED, {} FAILED",
+            rep.total, rep.passed, rep.failed
+        );
+    }
+    for item in &rep.results {
+        if !item.executed {
+            println!("○ [{}] not executed: `{}`", item.source, item.command);
+        } else if item.passed {
+            println!("✅ [{}] exit 0: `{}`", item.source, item.command);
+        } else {
+            println!(
+                "❌ [{}] exit {}: `{}`",
+                item.source, item.exit_code, item.command
+            );
+            if !item.stderr.is_empty() {
+                println!("    stderr: {}", item.stderr);
+            }
+        }
+    }
+}
 
 #[derive(Parser)]
 #[command(name = "akatsuki", version = VERSION, about = "Universal Living System Memory & Architectural Contracts Gateway")]
@@ -129,7 +174,7 @@ pub enum Commands {
     Log {
         #[arg(short, long)]
         project: Option<String>,
-        #[arg(short, long)]
+        #[arg(short, long, allow_hyphen_values = true)]
         summary: String,
         #[arg(short, long)]
         device: Option<String>,
@@ -153,9 +198,9 @@ pub enum Commands {
     #[command(about = "Surgically replace a markdown section under a heading")]
     Replace {
         note: String,
-        #[arg(long)]
+        #[arg(short = 'H', long)]
         heading: String,
-        #[arg(long, allow_hyphen_values = true)]
+        #[arg(short, long, allow_hyphen_values = true)]
         content: String,
         #[arg(long)]
         json: bool,
@@ -166,7 +211,7 @@ pub enum Commands {
         note: String,
         #[arg(short, long)]
         key: String,
-        #[arg(short, long)]
+        #[arg(short, long, allow_hyphen_values = true)]
         value: String,
         #[arg(long)]
         json: bool,
@@ -198,6 +243,8 @@ pub enum Commands {
     List {
         #[arg(short, long)]
         domain: Option<String>,
+        #[arg(short = 'n', long)]
+        limit: Option<usize>,
         #[arg(long)]
         json: bool,
     },
@@ -242,7 +289,41 @@ pub enum Commands {
     Mcp {},
 }
 
+impl Commands {
+    pub fn is_json(&self) -> bool {
+        match self {
+            Commands::Search { json, .. }
+            | Commands::Read { json, .. }
+            | Commands::Contract { json, .. }
+            | Commands::Blast { json, .. }
+            | Commands::Map { json, .. }
+            | Commands::Services { json }
+            | Commands::Projects { json }
+            | Commands::Get { json, .. }
+            | Commands::Query { json, .. }
+            | Commands::Log { json, .. }
+            | Commands::Write { json, .. }
+            | Commands::Replace { json, .. }
+            | Commands::Set { json, .. }
+            | Commands::Append { json, .. }
+            | Commands::Daily { json, .. }
+            | Commands::List { json, .. }
+            | Commands::Lint { json }
+            | Commands::Verify { json }
+            | Commands::Test { json, .. }
+            | Commands::Reconcile { json, .. } => *json,
+            Commands::SetupModels {} | Commands::Mcp {} => false,
+        }
+    }
+}
+
 pub fn run_cli(cli: Cli) -> Result<()> {
+    if matches!(cli.command, Commands::SetupModels {}) {
+        let status = crate::vectors::setup_models()?;
+        println!("{}", status);
+        return Ok(());
+    }
+
     let vault = resolve_vault_path(cli.vault.as_deref())?;
 
     match cli.command {
@@ -255,12 +336,22 @@ pub fn run_cli(cli: Cli) -> Result<()> {
             compact,
             json,
         } => {
-            let hits = search_vault(&vault, &query, domain.as_deref(), limit, with_graph, &mode)?;
-            let degradation = if mode == "bm25" {
-                None
-            } else {
-                crate::vectors::hybrid_note(&vault)
-            };
+            let outcome = search_vault_with_notice(
+                &vault,
+                &query,
+                domain.as_deref(),
+                limit,
+                with_graph,
+                &mode,
+            )?;
+            let hits = outcome.hits;
+            let degradation = outcome.notice.or_else(|| {
+                if mode == "bm25" {
+                    None
+                } else {
+                    crate::vectors::hybrid_note(&vault)
+                }
+            });
             if json {
                 println!("{}", serde_json::to_string_pretty(&hits)?);
                 if let Some(note) = degradation {
@@ -537,8 +628,15 @@ pub fn run_cli(cli: Cli) -> Result<()> {
                 println!("{}", content);
             }
         }
-        Commands::List { domain, json } => {
-            let notes = list_notes(&vault, domain.as_deref())?;
+        Commands::List {
+            domain,
+            limit,
+            json,
+        } => {
+            let mut notes = list_notes(&vault, domain.as_deref())?;
+            if let Some(max_items) = limit {
+                notes.truncate(max_items);
+            }
             if json {
                 println!("{}", serde_json::to_string_pretty(&notes)?);
             } else {
@@ -563,7 +661,7 @@ pub fn run_cli(cli: Cli) -> Result<()> {
                 }
             }
             if !rep.passed {
-                std::process::exit(1);
+                return Err(ReportedFailure.into());
             }
         }
         Commands::Verify { json } => {
@@ -585,7 +683,7 @@ pub fn run_cli(cli: Cli) -> Result<()> {
                 }
             }
             if !rep.passed {
-                std::process::exit(1);
+                return Err(ReportedFailure.into());
             }
         }
         Commands::Test {
@@ -597,35 +695,10 @@ pub fn run_cli(cli: Cli) -> Result<()> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&rep)?);
             } else {
-                if dry_run {
-                    println!(
-                        "Dry-run: {} assertion(s) discovered, none executed",
-                        rep.total
-                    );
-                } else {
-                    println!(
-                        "Ran {} verification assertion(s): {} PASSED, {} FAILED",
-                        rep.total, rep.passed, rep.failed
-                    );
-                }
-                for item in rep.results {
-                    if !item.executed {
-                        println!("○ [{}] not executed: `{}`", item.source, item.command);
-                    } else if item.passed {
-                        println!("✅ [{}] exit 0: `{}`", item.source, item.command);
-                    } else {
-                        println!(
-                            "❌ [{}] exit {}: `{}`",
-                            item.source, item.exit_code, item.command
-                        );
-                        if !item.stderr.is_empty() {
-                            println!("    stderr: {}", item.stderr);
-                        }
-                    }
-                }
+                print_test_report(&rep, dry_run);
             }
             if rep.failed > 0 {
-                std::process::exit(1);
+                return Err(ReportedFailure.into());
             }
         }
         Commands::Reconcile { dry_run, json } => {

@@ -17,6 +17,9 @@ pub const DOMAIN_MOCS: &[(&str, &str)] = &[
 /// Vault root anchors are never orphans.
 pub const ROOT_ANCHORS: &[&str] = &["index.md", "operator.md", "agents.md", "readme.md"];
 
+/// Directory names excluded consistently across all vault walkers (indexer, resolver, verifier).
+pub const IGNORED_VAULT_DIRS: &[&str] = &["node_modules", "__pycache__", "_templates"];
+
 pub const RAW_EXTS: &[&str] = &[
     ".conf", ".yaml", ".yml", ".json", ".toml", ".sh", ".py", ".sql", ".ini", ".env", ".service",
 ];
@@ -55,3 +58,9 @@ pub const MCP_SPILL_CEILING_BYTES: usize = 3_800;
 
 /// Byte ceiling for a single `resources/read` response over MCP stdio.
 pub const MAX_MCP_RESOURCE_BYTES: usize = 65_536;
+
+/// Canonical catalog note indexing multiple services from markdown tables.
+pub const DOMAIN_SERVICES_CATALOG: &str = "40-Systems/Services-Catalog.md";
+
+/// Maximum traversal nodes emitted per direction in `akatsuki map`.
+pub const MAX_MAP_NODES: usize = 500;

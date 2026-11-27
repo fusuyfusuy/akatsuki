@@ -19,15 +19,19 @@ const MAX_CHUNK_CHARS: usize = 1200;
 /// Characters of a chunk kept as its preview.
 const PREVIEW_CHARS: usize = 280;
 
-pub fn get_models_dir() -> Result<PathBuf> {
+fn models_dir_path() -> Result<PathBuf> {
     let home = dirs::home_dir().context("Could not determine user home directory")?;
-    let dir = home.join(".cache/akatsuki/models/intfloat_multilingual-e5-small");
+    Ok(home.join(".cache/akatsuki/models/intfloat_multilingual-e5-small"))
+}
+
+pub fn get_models_dir() -> Result<PathBuf> {
+    let dir = models_dir_path()?;
     std::fs::create_dir_all(&dir)?;
     Ok(dir)
 }
 
 pub fn are_models_available() -> bool {
-    match get_models_dir() {
+    match models_dir_path() {
         Ok(dir) => {
             dir.join("tokenizer.json").is_file()
                 && dir.join("config.json").is_file()
@@ -74,7 +78,68 @@ pub fn chunk_note(rel_path: &str, content: &str) -> Result<Vec<NoteChunk>> {
     Ok(chunk_parsed(rel_path, &fm, &body))
 }
 
-fn chunk_parsed(rel_path: &str, fm: &Value, body: &str) -> Vec<NoteChunk> {
+fn push_split_units(
+    breadcrumb: &str,
+    units: Vec<&str>,
+    sep: &str,
+    windows: &mut Vec<(String, String)>,
+) {
+    let mut buffer: Vec<&str> = Vec::new();
+    let mut buffer_chars = 0usize;
+    let sep_chars = sep.chars().count();
+
+    for unit in units {
+        let unit = unit.trim();
+        if unit.is_empty() {
+            continue;
+        }
+        let unit_chars = unit.chars().count();
+        if unit_chars > MAX_CHUNK_CHARS {
+            if !buffer.is_empty() {
+                windows.push((breadcrumb.to_string(), buffer.join(sep)));
+                buffer.clear();
+                buffer_chars = 0;
+            }
+            if sep == "\n\n" {
+                push_split_units(breadcrumb, unit.split('\n').collect(), "\n", windows);
+            } else {
+                let mut start = 0usize;
+                let mut count = 0usize;
+                for (idx, _) in unit.char_indices() {
+                    if count == MAX_CHUNK_CHARS {
+                        windows.push((breadcrumb.to_string(), unit[start..idx].to_string()));
+                        start = idx;
+                        count = 0;
+                    }
+                    count += 1;
+                }
+                if start < unit.len() {
+                    windows.push((breadcrumb.to_string(), unit[start..].to_string()));
+                }
+            }
+            continue;
+        }
+        if buffer_chars + unit_chars > MAX_CHUNK_CHARS && !buffer.is_empty() {
+            windows.push((breadcrumb.to_string(), buffer.join(sep)));
+            buffer.clear();
+            buffer_chars = 0;
+        }
+        buffer.push(unit);
+        buffer_chars += unit_chars + sep_chars;
+    }
+    if !buffer.is_empty() {
+        windows.push((breadcrumb.to_string(), buffer.join(sep)));
+    }
+}
+
+fn chunk_parsed(rel_path: &str, fm: &Value, raw_body: &str) -> Vec<NoteChunk> {
+    let owned_body;
+    let body = if raw_body.contains('\r') {
+        owned_body = raw_body.replace("\r\n", "\n").replace('\r', "\n");
+        owned_body.as_str()
+    } else {
+        raw_body
+    };
     let stem = Path::new(rel_path)
         .file_stem()
         .and_then(|s| s.to_str())
@@ -174,29 +239,20 @@ fn chunk_parsed(rel_path: &str, fm: &Value, body: &str) -> Vec<NoteChunk> {
 
     let mut windows: Vec<(String, String)> = Vec::new();
     for (breadcrumb, text) in sections {
-        if text.chars().count() <= MAX_CHUNK_CHARS {
-            windows.push((breadcrumb, text));
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
             continue;
         }
-        let mut buffer: Vec<&str> = Vec::new();
-        let mut buffer_chars = 0usize;
-        for paragraph in text.split("\n\n") {
-            let paragraph = paragraph.trim();
-            if paragraph.is_empty() {
-                continue;
-            }
-            let paragraph_chars = paragraph.chars().count();
-            if buffer_chars + paragraph_chars > MAX_CHUNK_CHARS && !buffer.is_empty() {
-                windows.push((breadcrumb.clone(), buffer.join("\n\n")));
-                buffer.clear();
-                buffer_chars = 0;
-            }
-            buffer.push(paragraph);
-            buffer_chars += paragraph_chars + 2;
+        if trimmed.chars().count() <= MAX_CHUNK_CHARS {
+            windows.push((breadcrumb, trimmed.to_string()));
+            continue;
         }
-        if !buffer.is_empty() {
-            windows.push((breadcrumb, buffer.join("\n\n")));
-        }
+        push_split_units(
+            &breadcrumb,
+            trimmed.split("\n\n").collect(),
+            "\n\n",
+            &mut windows,
+        );
     }
 
     if windows.is_empty() {
@@ -332,7 +388,15 @@ pub fn setup_models() -> Result<String> {
             let path = repo.get(file)?;
             let dest = target_dir.join(file);
             if path != dest {
-                std::fs::copy(&path, &dest)?;
+                let stage = target_dir.join(format!(".{}.tmp.{}", file, std::process::id()));
+                if let Err(e) = std::fs::copy(&path, &stage) {
+                    let _ = std::fs::remove_file(&stage);
+                    return Err(e.into());
+                }
+                if let Err(e) = std::fs::rename(&stage, &dest) {
+                    let _ = std::fs::remove_file(&stage);
+                    return Err(e.into());
+                }
             }
         }
 
@@ -345,6 +409,14 @@ pub fn setup_models() -> Result<String> {
     {
         bail!("Vector features disabled. Build akatsuki with --features vectors to enable model setup.");
     }
+}
+
+#[cfg(feature = "vectors")]
+fn cap_bert_seq(seq: &[u32], max_tokens: usize) -> Vec<u32> {
+    let mut out = Vec::with_capacity(max_tokens);
+    out.extend_from_slice(&seq[..max_tokens - 1]);
+    out.push(seq[seq.len() - 1]);
+    out
 }
 
 #[cfg(feature = "vectors")]
@@ -377,7 +449,7 @@ pub mod candle_engine {
         }
 
         pub fn load() -> Result<Self> {
-            let model_dir = get_models_dir()?;
+            let model_dir = models_dir_path()?;
             let config_path = model_dir.join("config.json");
             let tokenizer_path = model_dir.join("tokenizer.json");
             let weights_path = model_dir.join("model.safetensors");
@@ -419,8 +491,8 @@ pub mod candle_engine {
 
         pub fn encode_passage(&self, text: &str) -> Result<Vec<f32>> {
             let trimmed = text.trim();
-            if let Some(rest) = trimmed.strip_prefix("passage: ") {
-                return self.encode_single(rest);
+            if trimmed.starts_with("passage: ") {
+                return self.encode_single(trimmed);
             }
             self.encode_single(&format!("passage: {}", trimmed))
         }
@@ -432,15 +504,25 @@ pub mod candle_engine {
                 .map_err(|e| anyhow::anyhow!("Tokenization failed: {}", e))?;
 
             // BERT position embeddings are strictly bounded to max_position_embeddings (512).
+            // When truncating, keep the final `[SEP]` token in position 511.
             const MAX_TOKENS: usize = 512;
-            let ids = encoding.get_ids();
-            let type_ids = encoding.get_type_ids();
-            let mask = encoding.get_attention_mask();
-            let len = ids.len().min(MAX_TOKENS);
+            let raw_ids = encoding.get_ids();
+            let raw_type_ids = encoding.get_type_ids();
+            let raw_mask = encoding.get_attention_mask();
 
-            let token_tensor = Tensor::new(&ids[..len], &self.device)?.unsqueeze(0)?;
-            let token_type_tensor = Tensor::new(&type_ids[..len], &self.device)?.unsqueeze(0)?;
-            let mask_tensor = Tensor::new(&mask[..len], &self.device)?.unsqueeze(0)?;
+            let (cap_ids, cap_types, cap_mask);
+            let (ids, type_ids, mask): (&[u32], &[u32], &[u32]) = if raw_ids.len() > MAX_TOKENS {
+                cap_ids = cap_bert_seq(raw_ids, MAX_TOKENS);
+                cap_types = cap_bert_seq(raw_type_ids, MAX_TOKENS);
+                cap_mask = cap_bert_seq(raw_mask, MAX_TOKENS);
+                (&cap_ids, &cap_types, &cap_mask)
+            } else {
+                (raw_ids, raw_type_ids, raw_mask)
+            };
+
+            let token_tensor = Tensor::new(ids, &self.device)?.unsqueeze(0)?;
+            let token_type_tensor = Tensor::new(type_ids, &self.device)?.unsqueeze(0)?;
+            let mask_tensor = Tensor::new(mask, &self.device)?.unsqueeze(0)?;
 
             let output =
                 self.model
@@ -454,8 +536,12 @@ pub mod candle_engine {
             let sum_mask = mask_expanded.sum(1)?.clamp(1e-9, f64::MAX)?;
             let mean_pooled = sum_embeddings.broadcast_div(&sum_mask)?;
 
-            // L2 normalize so cosine similarity is a plain dot product.
-            let norm = mean_pooled.sqr()?.sum_keepdim(1)?.sqrt()?;
+            // L2 normalize so cosine similarity is a plain dot product (clamped for zero-norm safety).
+            let norm = mean_pooled
+                .sqr()?
+                .sum_keepdim(1)?
+                .sqrt()?
+                .clamp(1e-12, f64::MAX)?;
             let normalized = mean_pooled.broadcast_div(&norm)?;
 
             Ok(normalized.squeeze(0)?.to_vec1()?)
@@ -670,11 +756,17 @@ pub fn search_vectors(
                     query_vector.len()
                 );
             }
+            if !vector.iter().all(|v| v.is_finite()) {
+                continue;
+            }
             let score: f32 = query_vector
                 .iter()
                 .zip(vector.iter())
                 .map(|(a, b)| a * b)
                 .sum();
+            if !score.is_finite() {
+                continue;
+            }
             let rounded = (score * 10000.0).round() as f64 / 10000.0;
 
             let candidate = SearchHit {
@@ -700,8 +792,7 @@ pub fn search_vectors(
         let mut hits: Vec<SearchHit> = best.into_values().collect();
         hits.sort_by(|a, b| {
             b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
+                .total_cmp(&a.score)
                 .then_with(|| a.rel_path.cmp(&b.rel_path))
         });
         hits.truncate(limit);

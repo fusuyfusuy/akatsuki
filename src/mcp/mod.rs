@@ -2,7 +2,7 @@
 
 use anyhow::Result;
 use serde_json::{json, Value};
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, BufRead, Write};
 use std::path::Path;
 
 use crate::constants::{
@@ -15,12 +15,15 @@ use crate::mutations::{
 };
 use crate::search::{
     execute_sql_query, format_hits_compact, get_keypath, list_notes, list_projects, list_services,
-    search_vault,
+    search_vault_with_notice,
 };
 use crate::storage::{
-    contained_path, extract_section, extract_toc, read_note_utf8, resolve_note_file_unique,
+    contained_path, extract_section, extract_toc, percent_decode, read_note_utf8,
+    resolve_note_file_unique,
 };
-use crate::verify::{lint_vault, reconcile_vault, run_verification_tests, verify_links};
+use crate::verify::{
+    lint_vault, reconcile_vault, run_verification_tests, verify_links, TestReport,
+};
 
 /// Longest accepted request payload; anything larger is drained and rejected.
 const MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
@@ -31,9 +34,12 @@ enum Frame {
         payload: String,
         content_length: bool,
     },
-    BadUtf8,
-    InvalidHeader,
-    TooLarge,
+    Error {
+        code: i64,
+        message: String,
+        content_length: bool,
+        fatal: bool,
+    },
 }
 
 enum BoundedLine {
@@ -88,11 +94,23 @@ fn is_http_header_start(trimmed: &str) -> bool {
 }
 
 fn read_content_length_frame<R: BufRead>(reader: &mut R, first_line: &str) -> io::Result<Frame> {
+    const MAX_HEADERS: usize = 64;
     let mut content_len: Option<usize> = None;
+    let mut header_count = 0usize;
     let mut current = first_line.trim_matches(['\r', '\n']).to_string();
+
     loop {
         if current.is_empty() {
             break;
+        }
+        header_count += 1;
+        if header_count > MAX_HEADERS {
+            return Ok(Frame::Error {
+                code: -32700,
+                message: "Parse error: too many Content-Length headers".to_string(),
+                content_length: true,
+                fatal: true,
+            });
         }
         if let Some(rest) = current
             .get(..15)
@@ -100,34 +118,89 @@ fn read_content_length_frame<R: BufRead>(reader: &mut R, first_line: &str) -> io
             .and_then(|_| current.get(15..))
         {
             match rest.trim().parse::<usize>() {
-                Ok(n) => content_len = Some(n),
-                Err(_) => return Ok(Frame::InvalidHeader),
+                Ok(n) if content_len.is_none() || content_len == Some(n) => content_len = Some(n),
+                _ => {
+                    return Ok(Frame::Error {
+                        code: -32700,
+                        message: "Parse error: invalid or conflicting Content-Length header"
+                            .to_string(),
+                        content_length: true,
+                        fatal: true,
+                    });
+                }
             }
         }
         match read_bounded_line(reader, 8192)? {
-            BoundedLine::Eof | BoundedLine::TooLarge => return Ok(Frame::InvalidHeader),
+            BoundedLine::Eof => {
+                return Ok(Frame::Error {
+                    code: -32700,
+                    message: "Parse error: unexpected EOF in Content-Length headers".to_string(),
+                    content_length: true,
+                    fatal: true,
+                });
+            }
+            BoundedLine::TooLarge => {
+                return Ok(Frame::Error {
+                    code: -32700,
+                    message: "Parse error: header line exceeds 8192 bytes".to_string(),
+                    content_length: true,
+                    fatal: true,
+                });
+            }
             BoundedLine::Line(bytes) => match String::from_utf8(bytes) {
                 Ok(s) => current = s.trim_matches(['\r', '\n']).to_string(),
-                Err(_) => return Ok(Frame::BadUtf8),
+                Err(_) => {
+                    return Ok(Frame::Error {
+                        code: -32700,
+                        message: "Parse error: invalid UTF-8 in frame header".to_string(),
+                        content_length: true,
+                        fatal: true,
+                    });
+                }
             },
         }
     }
 
     let Some(len) = content_len else {
-        return Ok(Frame::InvalidHeader);
+        return Ok(Frame::Error {
+            code: -32700,
+            message: "Parse error: missing Content-Length header".to_string(),
+            content_length: true,
+            fatal: true,
+        });
     };
     if len > MAX_REQUEST_BYTES {
-        let _ = io::copy(&mut reader.take(len as u64), &mut io::sink())?;
-        return Ok(Frame::TooLarge);
+        return Ok(Frame::Error {
+            code: -32600,
+            message: format!("Request exceeds {} bytes", MAX_REQUEST_BYTES),
+            content_length: true,
+            fatal: true,
+        });
     }
     let mut body = vec![0u8; len];
-    reader.read_exact(&mut body)?;
+    match reader.read_exact(&mut body) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+            return Ok(Frame::Error {
+                code: -32700,
+                message: "Parse error: unexpected EOF reading Content-Length body".to_string(),
+                content_length: true,
+                fatal: true,
+            });
+        }
+        Err(e) => return Err(e),
+    }
     match String::from_utf8(body) {
         Ok(payload) => Ok(Frame::Message {
             payload,
             content_length: true,
         }),
-        Err(_) => Ok(Frame::BadUtf8),
+        Err(_) => Ok(Frame::Error {
+            code: -32700,
+            message: "Parse error: invalid UTF-8".to_string(),
+            content_length: true,
+            fatal: false,
+        }),
     }
 }
 
@@ -137,9 +210,23 @@ fn read_frame<R: BufRead>(reader: &mut R) -> io::Result<Option<Frame>> {
     loop {
         match read_bounded_line(reader, MAX_REQUEST_BYTES)? {
             BoundedLine::Eof => return Ok(None),
-            BoundedLine::TooLarge => return Ok(Some(Frame::TooLarge)),
+            BoundedLine::TooLarge => {
+                return Ok(Some(Frame::Error {
+                    code: -32600,
+                    message: format!("Request exceeds {} bytes", MAX_REQUEST_BYTES),
+                    content_length: false,
+                    fatal: false,
+                }))
+            }
             BoundedLine::Line(bytes) => match String::from_utf8(bytes) {
-                Err(_) => return Ok(Some(Frame::BadUtf8)),
+                Err(_) => {
+                    return Ok(Some(Frame::Error {
+                        code: -32700,
+                        message: "Parse error: invalid UTF-8".to_string(),
+                        content_length: false,
+                        fatal: false,
+                    }))
+                }
                 Ok(line) => {
                     let trimmed = line.trim();
                     if trimmed.is_empty() {
@@ -184,26 +271,30 @@ fn validate_request(req: &Value) -> Result<Option<Request<'_>>, Value> {
         };
         return Err(rpc_error(Value::Null, -32600, what));
     };
-    let Some(id) = object.get("id") else {
-        return Ok(None);
-    };
-    if !(id.is_string() || id.is_number() || id.is_null()) {
-        return Err(rpc_error(
-            Value::Null,
-            -32600,
-            "id must be a string, number or null",
-        ));
+    let id_opt = object.get("id");
+    if let Some(id) = id_opt {
+        if !(id.is_string() || id.is_number() || id.is_null()) {
+            return Err(rpc_error(
+                Value::Null,
+                -32600,
+                "id must be a string, number or null",
+            ));
+        }
     }
+    let reply_id = id_opt.cloned().unwrap_or(Value::Null);
     if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-        return Err(rpc_error(id.clone(), -32600, "jsonrpc must be \"2.0\""));
+        return Err(rpc_error(reply_id, -32600, "jsonrpc must be \"2.0\""));
     }
     let Some(method) = object.get("method").and_then(Value::as_str) else {
-        return Err(rpc_error(id.clone(), -32600, "method must be a string"));
+        return Err(rpc_error(reply_id, -32600, "method must be a string"));
+    };
+    let Some(id) = id_opt else {
+        return Ok(None);
     };
     let params = match object.get("params") {
         None | Some(Value::Null) => json!({}),
         Some(p) if p.is_object() => p.clone(),
-        Some(_) => return Err(rpc_error(id.clone(), -32602, "params must be an object")),
+        Some(_) => return Err(rpc_error(reply_id, -32602, "params must be an object")),
     };
     Ok(Some(Request {
         id: id.clone(),
@@ -321,61 +412,107 @@ fn truncate_utf8_bytes(text: &str, max_bytes: usize, footer: &str) -> String {
     format!("{}{}", &text[..cut], footer)
 }
 
-fn read_contained_anchor(vault: &Path, rel: &str) -> Result<String, String> {
-    let path = contained_path(vault, rel).ok_or_else(|| format!("Path '{rel}' escapes vault."))?;
-    if !path.is_file() {
-        return Err(format!("{rel} not found in vault."));
-    }
-    read_note_utf8(&path).map_err(|e| format!("{e:#}"))
+enum ResourceErr {
+    InvalidParams(String),
+    NotFound(String),
+    Internal(String),
 }
 
-fn resolve_resource_payload(vault: &Path, uri: &str) -> Result<(&'static str, String), String> {
+fn read_contained_anchor(vault: &Path, rel: &str) -> Result<String, ResourceErr> {
+    let path = contained_path(vault, rel)
+        .ok_or_else(|| ResourceErr::InvalidParams(format!("Path '{rel}' escapes vault.")))?;
+    if !path.is_file() {
+        return Err(ResourceErr::NotFound(format!("{rel} not found in vault.")));
+    }
+    read_note_utf8(&path).map_err(|e| ResourceErr::Internal(format!("{e:#}")))
+}
+
+fn resolve_resource_payload(
+    vault: &Path,
+    uri: &str,
+) -> Result<(&'static str, String), ResourceErr> {
     match uri {
         "akatsuki://services" => {
-            let items = list_services(vault).map_err(|e| format!("Query failed: {e}"))?;
+            let items = list_services(vault)
+                .map_err(|e| ResourceErr::Internal(format!("Query failed: {e}")))?;
             if !items.is_empty() {
-                let text = serde_json::to_string_pretty(&items).unwrap_or_default();
+                let text = fit_json_list_to_ceiling_with(
+                    &items,
+                    "services",
+                    "Use akatsuki_query on services table for filtered subsets.",
+                    MAX_MCP_RESOURCE_BYTES,
+                );
                 return Ok(("application/json", text));
             }
-            if let Ok(cat) = read_contained_anchor(vault, "40-Systems/Services-Catalog.md") {
-                return Ok(("text/markdown", cat));
+            match read_contained_anchor(vault, "40-Systems/Services-Catalog.md") {
+                Ok(cat) => Ok(("text/markdown", cat)),
+                Err(ResourceErr::NotFound(_)) => Ok(("application/json", "[]".to_string())),
+                Err(err) => Err(err),
             }
-            Ok(("application/json", "[]".to_string()))
         }
         "akatsuki://projects" => {
-            let items = list_projects(vault).map_err(|e| format!("Query failed: {e}"))?;
+            let items = list_projects(vault)
+                .map_err(|e| ResourceErr::Internal(format!("Query failed: {e}")))?;
             if !items.is_empty() {
-                let text = serde_json::to_string_pretty(&items).unwrap_or_default();
+                let text = fit_json_list_to_ceiling_with(
+                    &items,
+                    "projects",
+                    "Read Projects-MOC or filter with akatsuki_query.",
+                    MAX_MCP_RESOURCE_BYTES,
+                );
                 return Ok(("application/json", text));
             }
-            if let Ok(moc) = read_contained_anchor(vault, "20-Projects/Projects-MOC.md") {
-                return Ok(("text/markdown", moc));
+            match read_contained_anchor(vault, "20-Projects/Projects-MOC.md") {
+                Ok(moc) => Ok(("text/markdown", moc)),
+                Err(ResourceErr::NotFound(_)) => Ok(("application/json", "[]".to_string())),
+                Err(err) => Err(err),
             }
-            Ok(("application/json", "[]".to_string()))
         }
         "akatsuki://operator" => {
             read_contained_anchor(vault, "OPERATOR.md").map(|t| ("text/markdown", t))
         }
         "akatsuki://daily" => read_daily_note(vault, None)
             .map(|(content, _)| ("text/markdown", content))
-            .map_err(|e| format!("Read daily failed: {e}")),
+            .map_err(|e| ResourceErr::Internal(format!("Read daily failed: {e}"))),
         "akatsuki://invariants" => {
             read_contained_anchor(vault, "AGENTS.md").map(|t| ("text/markdown", t))
         }
         "akatsuki://index" => {
             read_contained_anchor(vault, "INDEX.md").map(|t| ("text/markdown", t))
         }
-        _ if uri.starts_with("akatsuki://") => {
-            let target = uri.trim_start_matches("akatsuki://").trim();
-            if target.is_empty() {
-                return Err("Resource URI missing note target.".to_string());
+        _ => {
+            let Some(raw_target) = uri.strip_prefix("akatsuki://") else {
+                return Err(ResourceErr::InvalidParams(format!(
+                    "Unsupported resource URI: '{uri}'"
+                )));
+            };
+            let decoded = percent_decode(raw_target);
+            let target = decoded.trim();
+            if target.is_empty()
+                || target.starts_with('/')
+                || target.starts_with('\\')
+                || target.starts_with('~')
+                || target.contains('\\')
+                || target.contains('\0')
+                || target.split('/').any(|seg| seg == "..")
+                || target.starts_with("akatsuki://")
+            {
+                return Err(ResourceErr::InvalidParams(format!(
+                    "Invalid resource URI target: '{uri}'"
+                )));
             }
-            let note_path =
-                resolve_note_file_unique(vault, target).map_err(|e| format!("{e:#}"))?;
-            let content = read_note_utf8(&note_path).map_err(|e| format!("{e:#}"))?;
+            let note_path = resolve_note_file_unique(vault, target).map_err(|e| {
+                let msg = format!("{e:#}");
+                if msg.starts_with("Ambiguous note") {
+                    ResourceErr::InvalidParams(msg)
+                } else {
+                    ResourceErr::NotFound(msg)
+                }
+            })?;
+            let content =
+                read_note_utf8(&note_path).map_err(|e| ResourceErr::Internal(format!("{e:#}")))?;
             Ok(("text/markdown", content))
         }
-        _ => Err(format!("Unsupported resource URI: '{uri}'")),
     }
 }
 
@@ -390,11 +527,15 @@ fn handle_resources_read(vault: &Path, id: Value, params: &Value) -> Value {
 
     match resolve_resource_payload(vault, uri) {
         Ok((mime, text)) => {
-            let capped = truncate_utf8_bytes(
-                &text,
-                MAX_MCP_RESOURCE_BYTES,
-                "\n\n[... Truncated at 64 KB MCP resource ceiling ...]",
-            );
+            let capped = if mime == "application/json" {
+                text
+            } else {
+                truncate_utf8_bytes(
+                    &text,
+                    MAX_MCP_RESOURCE_BYTES,
+                    "\n\n[... Truncated at 64 KB MCP resource ceiling ...]",
+                )
+            };
             json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -407,7 +548,9 @@ fn handle_resources_read(vault: &Path, id: Value, params: &Value) -> Value {
                 }
             })
         }
-        Err(msg) => rpc_error(id, -32602, msg),
+        Err(ResourceErr::InvalidParams(msg)) => rpc_error(id, -32602, msg),
+        Err(ResourceErr::NotFound(msg)) => rpc_error(id, -32002, msg),
+        Err(ResourceErr::Internal(msg)) => rpc_error(id, -32603, msg),
     }
 }
 
@@ -458,19 +601,19 @@ pub fn run_mcp_server(vault: &Path) -> Result<()> {
     let mut stdout = io::stdout();
 
     while let Some(frame) = read_frame(&mut stdin)? {
-        let mut use_cl = false;
+        let use_cl;
+        let mut should_close = false;
         let response = match frame {
-            Frame::BadUtf8 => Some(rpc_error(Value::Null, -32700, "Parse error: invalid UTF-8")),
-            Frame::InvalidHeader => Some(rpc_error(
-                Value::Null,
-                -32700,
-                "Parse error: invalid Content-Length header",
-            )),
-            Frame::TooLarge => Some(rpc_error(
-                Value::Null,
-                -32600,
-                format!("Request exceeds {} bytes", MAX_REQUEST_BYTES),
-            )),
+            Frame::Error {
+                code,
+                message,
+                content_length,
+                fatal,
+            } => {
+                use_cl = content_length;
+                should_close = fatal;
+                Some(rpc_error(Value::Null, code, message))
+            }
             Frame::Message {
                 payload,
                 content_length,
@@ -508,6 +651,9 @@ pub fn run_mcp_server(vault: &Path) -> Result<()> {
             }
             stdout.flush()?;
         }
+        if should_close {
+            break;
+        }
     }
 
     Ok(())
@@ -522,6 +668,142 @@ macro_rules! tri {
         }
     };
 }
+/// Bounds JSON array responses cleanly under `ceiling` bytes
+/// so MCP hosts never see truncated invalid JSON.
+fn fit_json_list_to_ceiling_with(
+    items: &[Value],
+    field_name: &str,
+    hint: &str,
+    ceiling: usize,
+) -> String {
+    let pretty = serde_json::to_string_pretty(items).unwrap_or_default();
+    if pretty.len() <= ceiling {
+        return pretty;
+    }
+    let compact = serde_json::to_string(items).unwrap_or(pretty);
+    if compact.len() <= ceiling {
+        return compact;
+    }
+
+    let make_envelope = |count: usize| -> String {
+        let mut obj = serde_json::Map::new();
+        obj.insert("total".to_string(), json!(items.len()));
+        obj.insert("returned".to_string(), json!(count));
+        obj.insert("truncated".to_string(), json!(true));
+        obj.insert("hint".to_string(), json!(hint));
+        obj.insert(
+            field_name.to_string(),
+            Value::Array(items[..count].to_vec()),
+        );
+        serde_json::to_string(&Value::Object(obj)).unwrap_or_default()
+    };
+
+    let mut lo = 0usize;
+    let mut hi = items.len();
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if make_envelope(mid).len() <= ceiling {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let out = make_envelope(lo);
+    if out.len() <= ceiling {
+        out
+    } else {
+        json!({
+            "total": items.len(),
+            "returned": 0,
+            "truncated": true,
+            "hint": hint
+        })
+        .to_string()
+    }
+}
+
+fn fit_json_list_to_ceiling(items: &[Value], field_name: &str, hint: &str) -> String {
+    fit_json_list_to_ceiling_with(items, field_name, hint, MCP_SPILL_CEILING_BYTES)
+}
+
+fn fit_json_value_or_summary(val: &Value, fallback_envelope: impl Fn(usize) -> Value) -> String {
+    let pretty = serde_json::to_string_pretty(val).unwrap_or_default();
+    if pretty.len() <= MCP_SPILL_CEILING_BYTES {
+        return pretty;
+    }
+    let compact = serde_json::to_string(val).unwrap_or(pretty);
+    if compact.len() <= MCP_SPILL_CEILING_BYTES {
+        return compact;
+    }
+    for cap in [2400usize, 1600, 900, 300, 0] {
+        let encoded = serde_json::to_string(&fallback_envelope(cap)).unwrap_or_default();
+        if encoded.len() <= MCP_SPILL_CEILING_BYTES {
+            return encoded;
+        }
+    }
+    json!({ "truncated": true }).to_string()
+}
+
+fn fit_test_report_to_ceiling(mut rep: TestReport) -> String {
+    let pretty = serde_json::to_string_pretty(&rep).unwrap_or_default();
+    if pretty.len() <= MCP_SPILL_CEILING_BYTES {
+        return pretty;
+    }
+    let compact = serde_json::to_string(&rep).unwrap_or(pretty);
+    if compact.len() <= MCP_SPILL_CEILING_BYTES {
+        return compact;
+    }
+
+    // Prioritize failed tests first, then cap per-item fields and binary-search keep count.
+    rep.results.sort_by_key(|r| r.passed);
+    for item in &mut rep.results {
+        if item.command.len() > 240 {
+            item.command = truncate_utf8_bytes(&item.command, 240, "...");
+        }
+        if item.stdout.len() > 240 {
+            item.stdout = truncate_utf8_bytes(&item.stdout, 240, "...");
+        }
+        if item.stderr.len() > 240 {
+            item.stderr = truncate_utf8_bytes(&item.stderr, 240, "...");
+        }
+    }
+    let total_results = rep.results.len();
+    let make_payload = |keep: usize| -> String {
+        let payload = json!({
+            "total": rep.total,
+            "passed": rep.passed,
+            "failed": rep.failed,
+            "truncated": true,
+            "omitted_results": total_results - keep,
+            "hint": "Pass 'note' to filter to a specific note's assertions.",
+            "results": &rep.results[..keep],
+        });
+        serde_json::to_string(&payload).unwrap_or_default()
+    };
+    let mut lo = 0usize;
+    let mut hi = total_results;
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if make_payload(mid).len() <= MCP_SPILL_CEILING_BYTES {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let out = make_payload(lo);
+    if out.len() <= MCP_SPILL_CEILING_BYTES {
+        out
+    } else {
+        json!({
+            "total": rep.total,
+            "passed": rep.passed,
+            "failed": rep.failed,
+            "truncated": true
+        })
+        .to_string()
+    }
+}
+
 pub fn dispatch_tool(vault: &Path, name: &str, args: &Value) -> (String, bool) {
     match name {
         "akatsuki_search" => {
@@ -533,15 +815,27 @@ pub fn dispatch_tool(vault: &Path, name: &str, args: &Value) -> (String, bool) {
             // Hybrid is the default intent; degradation is explicitly surfaced.
             let mode = tri!(opt_str(args, "mode")).unwrap_or("hybrid");
 
-            match search_vault(vault, query, domain, limit, with_graph, mode) {
-                Ok(hits) => {
-                    let mut text = format_hits_compact(&hits);
-                    if mode != "bm25" {
-                        if let Some(note) = crate::vectors::hybrid_note(vault) {
-                            text.push_str(&format!("\n⚠ {}", note));
+            match search_vault_with_notice(vault, query, domain, limit, with_graph, mode) {
+                Ok(outcome) => {
+                    let mut text = format_hits_compact(&outcome.hits);
+                    let degradation = outcome.notice.or_else(|| {
+                        if mode == "bm25" {
+                            None
+                        } else {
+                            crate::vectors::hybrid_note(vault)
                         }
+                    });
+                    if let Some(note) = degradation {
+                        text.push_str(&format!("\n⚠ {}", note));
                     }
-                    (text, false)
+                    (
+                        truncate_utf8_bytes(
+                            &text,
+                            MCP_SPILL_CEILING_BYTES,
+                            "\n... [truncated at 3.8 KB MCP ceiling; lower 'limit']",
+                        ),
+                        false,
+                    )
                 }
                 Err(e) => (format!("Search failed: {}", e), true),
             }
@@ -584,10 +878,15 @@ pub fn dispatch_tool(vault: &Path, name: &str, args: &Value) -> (String, bool) {
                         false,
                     );
                 }
+                let text = format!(
+                    "Table of Contents for {stem}:\n  {}",
+                    toc_lines.join("\n  ")
+                );
                 return (
-                    format!(
-                        "Table of Contents for {stem}:\n  {}",
-                        toc_lines.join("\n  ")
+                    truncate_utf8_bytes(
+                        &text,
+                        MCP_SPILL_CEILING_BYTES,
+                        "\n... [TOC truncated at 3.8 KB MCP ceiling]",
                     ),
                     false,
                 );
@@ -602,12 +901,17 @@ pub fn dispatch_tool(vault: &Path, name: &str, args: &Value) -> (String, bool) {
                         } else {
                             format!("  - {}", toc_lines.join("\n  - "))
                         };
+                        let err_msg = format!(
+                            "Section '{}' not found in '{}'.\nAvailable sections:\n{}",
+                            sec,
+                            p.display(),
+                            hint
+                        );
                         return (
-                            format!(
-                                "Section '{}' not found in '{}'.\nAvailable sections:\n{}",
-                                sec,
-                                p.display(),
-                                hint
+                            truncate_utf8_bytes(
+                                &err_msg,
+                                MCP_SPILL_CEILING_BYTES,
+                                "\n... [section list truncated at 3.8 KB ceiling]",
                             ),
                             true,
                         );
@@ -616,29 +920,84 @@ pub fn dispatch_tool(vault: &Path, name: &str, args: &Value) -> (String, bool) {
             } else {
                 content
             };
-            let effective_budget = budget.or(Some(MCP_DEFAULT_READ_BUDGET));
+            let effective_budget = match budget {
+                Some(0) => None,
+                Some(b) => Some(b),
+                None => Some(MCP_DEFAULT_READ_BUDGET),
+            };
+            let budgeted = crate::storage::apply_token_budget(&selected, effective_budget);
             (
-                crate::storage::apply_token_budget(&selected, effective_budget),
+                truncate_utf8_bytes(
+                    &budgeted,
+                    MCP_SPILL_CEILING_BYTES,
+                    "\n... [truncated at 3.8 KB MCP ceiling; pass 'section' or smaller 'budget']",
+                ),
                 false,
             )
         }
         "akatsuki_contract" => {
             let note = tri!(req_str(args, &["note", "target", "path"]));
             match extract_contract(vault, note) {
-                Ok(contract) => (
-                    serde_json::to_string_pretty(&contract).unwrap_or_default(),
-                    false,
-                ),
+                Ok(contract) => {
+                    let val = serde_json::to_value(&contract).unwrap_or_default();
+                    let bounded = fit_json_value_or_summary(&val, |cap| {
+                        let item_cap = match cap {
+                            2400.. => 15,
+                            1600.. => 8,
+                            900.. => 4,
+                            300.. => 2,
+                            _ => 0,
+                        };
+                        json!({
+                            "rel_path": contract.rel_path,
+                            "stem": contract.stem,
+                            "title": contract.title,
+                            "type": contract.note_type,
+                            "summary": truncate_utf8_bytes(&contract.summary, 240, "..."),
+                            "ports": contract.ports.iter().take(item_cap).collect::<Vec<_>>(),
+                            "invariants_count": contract.invariants.len(),
+                            "verifications_count": contract.verifications.len(),
+                            "relations_count": contract.relations.len(),
+                            "dependencies_count": contract.dependencies.len(),
+                            "dependents_count": contract.dependents.len(),
+                            "invariants": contract.invariants.iter().take(item_cap).collect::<Vec<_>>(),
+                            "relations": contract.relations.iter().take(item_cap).collect::<Vec<_>>(),
+                            "truncated": true,
+                            "hint": "Use akatsuki_read with --section or akatsuki_query for full lists."
+                        })
+                    });
+                    (bounded, false)
+                }
                 Err(e) => (format!("Contract extraction failed: {}", e), true),
             }
         }
         "akatsuki_blast" => {
             let target = tri!(req_str(args, &["target", "note", "path"]));
             match calculate_blast_radius(vault, target) {
-                Ok(blast) => (
-                    serde_json::to_string_pretty(&blast).unwrap_or_default(),
-                    false,
-                ),
+                Ok(blast) => {
+                    let val = serde_json::to_value(&blast).unwrap_or_default();
+                    let bounded = fit_json_value_or_summary(&val, |cap| {
+                        let (up_n, down_n, sink_n) = match cap {
+                            2400.. => (15, 15, 8),
+                            1600.. => (8, 8, 4),
+                            900.. => (4, 4, 2),
+                            300.. => (1, 1, 1),
+                            _ => (0, 0, 0),
+                        };
+                        json!({
+                            "target": blast.target,
+                            "upstream_count": blast.upstream.len(),
+                            "downstream_count": blast.downstream.len(),
+                            "boundary_sinks_count": blast.boundary_sinks.len(),
+                            "upstream": blast.upstream.iter().take(up_n).collect::<Vec<_>>(),
+                            "downstream": blast.downstream.iter().take(down_n).collect::<Vec<_>>(),
+                            "boundary_sinks": blast.boundary_sinks.iter().take(sink_n).collect::<Vec<_>>(),
+                            "truncated": true,
+                            "hint": "Use akatsuki_query on relations/services tables for full listings."
+                        })
+                    });
+                    (bounded, false)
+                }
                 Err(e) => (format!("Blast radius failed: {}", e), true),
             }
         }
@@ -654,23 +1013,44 @@ pub fn dispatch_tool(vault: &Path, name: &str, args: &Value) -> (String, bool) {
             let target = tri!(req_str(args, &["target", "note", "path"]));
 
             match traverse_graph(vault, target, depth, direction) {
-                Ok(graph) => (
-                    serde_json::to_string_pretty(&graph.payload).unwrap_or_default(),
-                    false,
-                ),
+                Ok(graph) => {
+                    let bounded = fit_json_value_or_summary(&graph.payload, |cap| {
+                        let summary = truncate_utf8_bytes(
+                            &graph.text,
+                            cap,
+                            "\n... [truncated at 3.8 KB MCP ceiling; lower depth or pass direction]",
+                        );
+                        json!({
+                            "target": graph.payload.get("target").cloned().unwrap_or_else(|| json!(target)),
+                            "depth": depth,
+                            "direction": direction,
+                            "truncated": true,
+                            "summary": summary
+                        })
+                    });
+                    (bounded, false)
+                }
                 Err(e) => (format!("Map traversal failed: {}", e), true),
             }
         }
         "akatsuki_services" => match list_services(vault) {
             Ok(items) => (
-                serde_json::to_string_pretty(&items).unwrap_or_default(),
+                fit_json_list_to_ceiling(
+                    &items,
+                    "services",
+                    "Use akatsuki_query on services table for filtered subsets.",
+                ),
                 false,
             ),
             Err(e) => (format!("Query failed: {}", e), true),
         },
         "akatsuki_projects" => match list_projects(vault) {
             Ok(items) => (
-                serde_json::to_string_pretty(&items).unwrap_or_default(),
+                fit_json_list_to_ceiling(
+                    &items,
+                    "projects",
+                    "Read Projects-MOC or filter with akatsuki_query.",
+                ),
                 false,
             ),
             Err(e) => (format!("Query failed: {}", e), true),
@@ -700,17 +1080,62 @@ pub fn dispatch_tool(vault: &Path, name: &str, args: &Value) -> (String, bool) {
             }
         }
         "akatsuki_verify" => match verify_links(vault) {
-            Ok(rep) => (
-                serde_json::to_string_pretty(&rep).unwrap_or_default(),
-                !rep.passed,
-            ),
+            Ok(rep) => {
+                let is_err = !rep.passed;
+                let val = serde_json::to_value(&rep).unwrap_or_default();
+                let bounded = fit_json_value_or_summary(&val, |cap| {
+                    let n = match cap {
+                        2400.. => 15,
+                        1600.. => 8,
+                        900.. => 4,
+                        300.. => 1,
+                        _ => 0,
+                    };
+                    json!({
+                        "passed": rep.passed,
+                        "broken_wikilinks_count": rep.broken_wikilinks.len(),
+                        "broken_markdown_links_count": rep.broken_markdown_links.len(),
+                        "orphan_notes_count": rep.orphan_notes.len(),
+                        "broken_wikilinks": rep.broken_wikilinks.iter().take(n).collect::<Vec<_>>(),
+                        "broken_markdown_links": rep.broken_markdown_links.iter().take(n).collect::<Vec<_>>(),
+                        "orphan_notes": rep.orphan_notes.iter().take(n).collect::<Vec<_>>(),
+                        "truncated": true,
+                        "hint": "Run `akatsuki verify --json` in CLI for the complete list."
+                    })
+                });
+                (bounded, is_err)
+            }
             Err(e) => (format!("Verification failed: {}", e), true),
         },
         "akatsuki_lint" => match lint_vault(vault) {
-            Ok(rep) => (
-                serde_json::to_string_pretty(&rep).unwrap_or_default(),
-                !rep.passed,
-            ),
+            Ok(rep) => {
+                let is_err = !rep.passed;
+                let val = serde_json::to_value(&rep).unwrap_or_default();
+                let bounded = fit_json_value_or_summary(&val, |cap| {
+                    let n = match cap {
+                        2400.. => 20,
+                        1600.. => 10,
+                        900.. => 4,
+                        300.. => 1,
+                        _ => 0,
+                    };
+                    let errs: Vec<String> = rep
+                        .errors
+                        .iter()
+                        .take(n)
+                        .map(|e| truncate_utf8_bytes(e, 240, "..."))
+                        .collect();
+                    json!({
+                        "passed": rep.passed,
+                        "total_notes": rep.total_notes,
+                        "error_count": rep.errors.len(),
+                        "errors": errs,
+                        "truncated": true,
+                        "hint": "Run `akatsuki lint --json` in CLI for all errors."
+                    })
+                });
+                (bounded, is_err)
+            }
             Err(e) => (format!("Lint failed: {}", e), true),
         },
         "akatsuki_test" => {
@@ -718,20 +1143,8 @@ pub fn dispatch_tool(vault: &Path, name: &str, args: &Value) -> (String, bool) {
             let dry_run = tri!(arg_bool(args, "dry_run")).unwrap_or(false);
             match run_verification_tests(vault, note, dry_run) {
                 Ok(rep) => {
-                    let pretty = serde_json::to_string_pretty(&rep).unwrap_or_default();
-                    let raw = if pretty.len() > MCP_SPILL_CEILING_BYTES {
-                        serde_json::to_string(&rep).unwrap_or(pretty)
-                    } else {
-                        pretty
-                    };
-                    (
-                        truncate_utf8_bytes(
-                            &raw,
-                            MCP_SPILL_CEILING_BYTES,
-                            "\n... [truncated at 3.8 KB MCP ceiling; pass 'note' to filter]",
-                        ),
-                        rep.failed > 0,
-                    )
+                    let is_err = rep.failed > 0;
+                    (fit_test_report_to_ceiling(rep), is_err)
                 }
                 Err(e) => (format!("Tests failed: {}", e), true),
             }
@@ -739,33 +1152,33 @@ pub fn dispatch_tool(vault: &Path, name: &str, args: &Value) -> (String, bool) {
         "akatsuki_get" => {
             let keypath = tri!(req_str(args, &["key", "keypath"]));
             match get_keypath(vault, keypath) {
-                Ok(val) => (
-                    serde_json::to_string_pretty(&json!({ "keypath": keypath, "value": val }))
-                        .unwrap_or_default(),
-                    false,
-                ),
+                Ok(val) => {
+                    let payload = json!({ "keypath": keypath, "value": val });
+                    let bounded = fit_json_value_or_summary(&payload, |cap| {
+                        let rendered = serde_json::to_string(&val).unwrap_or_default();
+                        json!({
+                            "keypath": keypath,
+                            "truncated": true,
+                            "preview": truncate_utf8_bytes(&rendered, cap.max(120), "..."),
+                            "hint": "Query a narrower nested keypath or use CLI `akatsuki get`."
+                        })
+                    });
+                    (bounded, false)
+                }
                 Err(e) => (format!("Get failed: {}", e), true),
             }
         }
         "akatsuki_query" => {
             let sql = tri!(req_str(args, &["sql"]));
             match execute_sql_query(vault, sql) {
-                Ok(results) => {
-                    let pretty = serde_json::to_string_pretty(&results).unwrap_or_default();
-                    let raw = if pretty.len() > MCP_SPILL_CEILING_BYTES {
-                        serde_json::to_string(&results).unwrap_or(pretty)
-                    } else {
-                        pretty
-                    };
-                    (
-                        truncate_utf8_bytes(
-                            &raw,
-                            MCP_SPILL_CEILING_BYTES,
-                            "\n... [truncated at 3.8 KB MCP ceiling; add LIMIT to SQL query]",
-                        ),
-                        false,
-                    )
-                }
+                Ok(results) => (
+                    fit_json_list_to_ceiling(
+                        &results,
+                        "rows",
+                        "Add LIMIT or select fewer columns in your SQL query.",
+                    ),
+                    false,
+                ),
                 Err(e) => (format!("Query failed: {}", e), true),
             }
         }
@@ -813,7 +1226,14 @@ pub fn dispatch_tool(vault: &Path, name: &str, args: &Value) -> (String, bool) {
         "akatsuki_daily" => {
             let date = tri!(opt_str(args, "date"));
             match read_daily_note(vault, date) {
-                Ok((content, _)) => (content, false),
+                Ok((content, _)) => (
+                    truncate_utf8_bytes(
+                        &content,
+                        MCP_SPILL_CEILING_BYTES,
+                        "\n... [truncated at 3.8 KB MCP ceiling; read full note via akatsuki://daily]",
+                    ),
+                    false,
+                ),
                 Err(e) => (format!("Read daily failed: {}", e), true),
             }
         }
@@ -839,7 +1259,14 @@ pub fn dispatch_tool(vault: &Path, name: &str, args: &Value) -> (String, bool) {
                     if let Some(note) = &report.sync.vectors {
                         text.push_str(&format!("\n- vectors: {}", note));
                     }
-                    (text, false)
+                    (
+                        truncate_utf8_bytes(
+                            &text,
+                            MCP_SPILL_CEILING_BYTES,
+                            "\n... [truncated at 3.8 KB MCP ceiling; run `akatsuki reconcile --json` in CLI]",
+                        ),
+                        false,
+                    )
                 }
                 Err(e) => (format!("Reconcile failed: {}", e), true),
             }
@@ -852,17 +1279,11 @@ pub fn dispatch_tool(vault: &Path, name: &str, args: &Value) -> (String, bool) {
                     if let Some(max) = limit {
                         notes.truncate(max);
                     }
-                    let pretty = serde_json::to_string_pretty(&notes).unwrap_or_default();
-                    let raw = if pretty.len() > MCP_SPILL_CEILING_BYTES {
-                        serde_json::to_string(&notes).unwrap_or(pretty)
-                    } else {
-                        pretty
-                    };
                     (
-                        truncate_utf8_bytes(
-                            &raw,
-                            MCP_SPILL_CEILING_BYTES,
-                            "\n... [truncated at 3.8 KB MCP ceiling; pass 'domain' or 'limit' to narrow]",
+                        fit_json_list_to_ceiling(
+                            &notes,
+                            "notes",
+                            "Pass 'domain' or 'limit' to narrow results.",
                         ),
                         false,
                     )
@@ -878,7 +1299,7 @@ pub fn get_tool_definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "akatsuki_search",
-            "description": "Fast hybrid/BM25 search across living architecture, systems catalog, and notes. Compact response (<=2.5 KB).",
+            "description": "Fast hybrid/BM25 search across living architecture, systems catalog, and notes. Compact response (<=3.8 KB).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1164,8 +1585,9 @@ fn arg_bool(args: &Value, key: &str) -> Result<Option<bool>, String> {
     }
 }
 
-/// Accepts non-negative integers in numeric, integral-float, or string form.
+/// Accepts non-negative integers in numeric, exact integral-float, or string form.
 fn arg_usize(args: &Value, key: &str) -> Result<Option<usize>, String> {
+    const MAX_EXACT_F64_INT: f64 = 9_007_199_254_740_992.0; // 2^53
     let invalid = || format!("Invalid parameter '{key}': expected a non-negative integer.");
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -1174,8 +1596,8 @@ fn arg_usize(args: &Value, key: &str) -> Result<Option<usize>, String> {
                 return usize::try_from(u).map(Some).map_err(|_| invalid());
             }
             if let Some(f) = n.as_f64() {
-                if f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f <= (usize::MAX as f64) {
-                    return Ok(Some(f as usize));
+                if f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f < MAX_EXACT_F64_INT {
+                    return usize::try_from(f as u64).map(Some).map_err(|_| invalid());
                 }
             }
             Err(invalid())

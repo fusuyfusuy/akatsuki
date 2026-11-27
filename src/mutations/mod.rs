@@ -7,7 +7,7 @@
 //! helpers deliberately take no lock.
 
 use anyhow::{bail, Context, Result};
-use chrono::{Local, SecondsFormat};
+use chrono::{Local, NaiveDate, SecondsFormat};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -15,10 +15,11 @@ use std::path::{Path, PathBuf};
 use crate::constants::DOMAIN_MOCS;
 use crate::index::{open_cache_db, sync_vault_index};
 use crate::storage::{
-    auto_heal_frontmatter, contained_path, dump_frontmatter, is_raw_path, locate_section,
-    locate_section_exact, machine_id, normalize_heading, parse_frontmatter, patch_frontmatter_keys,
-    read_note_utf8, resolve_note_file_optional_unique, resolve_note_file_unique, split_frontmatter,
-    strip_fenced_code, write_atomic, VaultLock,
+    auto_heal_frontmatter, contained_path, dump_frontmatter, locate_section, locate_section_exact,
+    machine_id, normalize_heading, parse_frontmatter, patch_frontmatter_keys, read_note_utf8,
+    resolve_note_file_optional_unique, resolve_note_file_unique, resolve_vault_write_path,
+    restore_eol, split_frontmatter, strip_fenced_code, strip_inline_code, write_atomic, VaultLock,
+    WriteTargetKind,
 };
 
 /// The project that owns vault-maintenance entries in the daily audit trail.
@@ -95,13 +96,33 @@ fn reject_control_chars(field: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
-/// Re-applies CRLF line endings when `original` used them, so a one-line edit does
-/// not turn into a whole-file diff.
-fn restore_eol(original: &str, out: String) -> String {
-    if original.contains("\r\n") {
-        out.replace("\r\n", "\n").replace('\n', "\r\n")
-    } else {
-        out
+fn validate_note_ref_for_write(vault: &Path, rel_path: &str) -> Result<()> {
+    reject_control_chars("Note path", rel_path)?;
+    let trimmed = rel_path.trim();
+    if trimmed.is_empty() {
+        bail!("Note path must not be empty");
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with('\\') || trimmed.starts_with('~') {
+        bail!(
+            "Path '{}' is absolute; note paths must be vault-relative (e.g. '20-Projects/my-app.md')",
+            trimmed
+        );
+    }
+    ensure_writable_note_path(vault, rel_path, None)
+}
+
+fn stamp_markdown_provenance(text: &str) -> Result<String> {
+    let (mut fm, body) = parse_frontmatter(text)?;
+    stamp_provenance(&mut fm);
+    rewrite_note(text, &fm, &body, Some(Vec::new()), &|b| Ok(b.to_string()))
+}
+
+fn warn_parent_moc_registration(vault: &Path, rel_path: &str) {
+    if let Err(err) = register_in_parent_moc_if_present(vault, rel_path) {
+        eprintln!(
+            "⚠ Note '{}' was saved, but parent MOC registration failed: {}",
+            rel_path, err
+        );
     }
 }
 
@@ -114,46 +135,40 @@ pub fn write_note(
 ) -> Result<PathBuf> {
     reject_control_chars("Note path", rel_path)?;
     ensure_writable_note_path(vault, rel_path, None)?;
-    let _lock = VaultLock::acquire(vault)?;
+    let target_path = {
+        let _lock = VaultLock::acquire(vault)?;
+        let kind = if raw {
+            WriteTargetKind::Raw
+        } else {
+            WriteTargetKind::AutoRaw
+        };
+        let target = resolve_vault_write_path(vault, rel_path, kind)?;
+        ensure_writable_note_path(vault, &target.rel_path, Some(&target.abs_path))?;
 
-    let trimmed = rel_path.trim();
-    if trimmed.starts_with('/') || trimmed.starts_with('~') {
-        bail!(
-            "Path '{}' is absolute; note paths must be vault-relative (e.g. '20-Projects/my-app.md')",
-            trimmed
-        );
-    }
-    let target_rel = if !raw && !is_raw_path(trimmed) && !trimmed.ends_with(".md") {
-        format!("{}.md", trimmed)
-    } else {
-        trimmed.to_string()
+        let existed = target.abs_path.exists();
+        if existed && !overwrite {
+            bail!(
+                "File '{}' already exists. Pass overwrite=true to replace.",
+                target.rel_path
+            );
+        }
+
+        // Raw artifacts are stored verbatim; markdown notes get their frontmatter
+        // healed and fresh write provenance stamped so lint passes immediately.
+        let payload = if target.is_markdown {
+            let healed = auto_heal_frontmatter(content, &target.rel_path)?;
+            stamp_markdown_provenance(&healed)?
+        } else {
+            content.to_string()
+        };
+
+        write_atomic(&target.abs_path, &payload)?;
+        if !existed && target.is_markdown {
+            warn_parent_moc_registration(vault, &target.rel_path);
+        }
+        warn_record_audit(vault, "write", &target.rel_path);
+        target.abs_path
     };
-
-    let target_path = contained_path(vault, &target_rel)
-        .context("Path traversal outside vault boundary is forbidden")?;
-    ensure_writable_note_path(vault, rel_path, Some(&target_path))?;
-
-    let existed = target_path.exists();
-    if existed && !overwrite {
-        bail!(
-            "File '{}' already exists. Pass overwrite=true to replace.",
-            target_rel
-        );
-    }
-
-    // Raw artifacts are stored verbatim; markdown notes get their frontmatter
-    // completed so the strict lint gate can pass on a freshly written note.
-    let payload = if !raw && target_rel.ends_with(".md") {
-        auto_heal_frontmatter(content, &target_rel)?
-    } else {
-        content.to_string()
-    };
-
-    write_atomic(&target_path, &payload)?;
-    if !existed && !raw && target_rel.ends_with(".md") {
-        register_in_parent_moc_if_present(vault, &target_rel)?;
-    }
-    record_audit(vault, "write", &target_rel)?;
     sync_index(vault);
 
     Ok(target_path)
@@ -170,8 +185,10 @@ pub fn append_work_log(
     if let Some(device) = device {
         reject_control_chars("Device", device)?;
     }
-    let _lock = VaultLock::acquire(vault)?;
-    let entry = append_work_log_inner(vault, project, summary, device)?;
+    let entry = {
+        let _lock = VaultLock::acquire(vault)?;
+        append_work_log_inner(vault, project, summary, device)?
+    };
     sync_index(vault);
     Ok(entry)
 }
@@ -243,31 +260,32 @@ pub fn replace_section_in_note(
     heading: &str,
     new_section_content: &str,
 ) -> Result<()> {
-    reject_control_chars("Note path", rel_path)?;
+    validate_note_ref_for_write(vault, rel_path)?;
     ensure_valid_heading(heading)?;
-    ensure_writable_note_path(vault, rel_path, None)?;
-    let _lock = VaultLock::acquire(vault)?;
+    {
+        let _lock = VaultLock::acquire(vault)?;
 
-    let note_path = resolve_note_file_unique(vault, rel_path)?;
-    ensure_writable_note_path(vault, rel_path, Some(&note_path))?;
+        let note_path = resolve_note_file_unique(vault, rel_path)?;
+        ensure_writable_note_path(vault, rel_path, Some(&note_path))?;
 
-    let text = read_note_utf8(&note_path)?;
-    let (mut fm, body) = parse_frontmatter(&text)
-        .with_context(|| format!("Note '{}' has invalid frontmatter", note_path.display()))?;
+        let text = read_note_utf8(&note_path)?;
+        let (mut fm, body) = parse_frontmatter(&text)
+            .with_context(|| format!("Note '{}' has invalid frontmatter", note_path.display()))?;
 
-    stamp_provenance(&mut fm);
-    let edit = |b: &str| {
-        replaced_body(b, heading, new_section_content).with_context(|| {
-            format!(
-                "Heading '{}' not found in note '{}' (writers require an exact heading match)",
-                heading,
-                note_path.display()
-            )
-        })
-    };
-    let out = rewrite_note(&text, &fm, &body, Some(Vec::new()), &edit)?;
-    write_atomic(&note_path, &out)?;
-    record_audit(vault, "replace", &format!("{} #{}", rel_path, heading))?;
+        stamp_provenance(&mut fm);
+        let edit = |b: &str| {
+            replaced_body(b, heading, new_section_content).with_context(|| {
+                format!(
+                    "Heading '{}' not found in note '{}' (writers require an exact heading match)",
+                    heading,
+                    note_path.display()
+                )
+            })
+        };
+        let out = rewrite_note(&text, &fm, &body, Some(Vec::new()), &edit)?;
+        write_atomic(&note_path, &out)?;
+        warn_record_audit(vault, "replace", &format!("{} #{}", rel_path, heading));
+    }
     sync_index(vault);
 
     Ok(())
@@ -280,25 +298,27 @@ pub fn set_note_property(vault: &Path, rel_path: &str, keypath: &str, value: &st
 
 /// Sets a keypath to an already-typed value (no string re-interpretation).
 pub fn set_note_value(vault: &Path, rel_path: &str, keypath: &str, value: Value) -> Result<()> {
-    reject_control_chars("Note path", rel_path)?;
+    validate_note_ref_for_write(vault, rel_path)?;
     reject_control_chars("Keypath", keypath)?;
-    ensure_writable_note_path(vault, rel_path, None)?;
-    let _lock = VaultLock::acquire(vault)?;
+    {
+        let _lock = VaultLock::acquire(vault)?;
 
-    let note_path = resolve_note_file_unique(vault, rel_path)?;
-    ensure_writable_note_path(vault, rel_path, Some(&note_path))?;
+        let note_path = resolve_note_file_unique(vault, rel_path)?;
+        ensure_writable_note_path(vault, rel_path, Some(&note_path))?;
 
-    let text = read_note_utf8(&note_path)?;
-    let (mut fm, body) = parse_frontmatter(&text)
-        .with_context(|| format!("Note '{}' has invalid frontmatter", note_path.display()))?;
+        let text = read_note_utf8(&note_path)?;
+        let (mut fm, body) = parse_frontmatter(&text)
+            .with_context(|| format!("Note '{}' has invalid frontmatter", note_path.display()))?;
 
-    let top_level = (!keypath.trim().contains('.')).then(|| vec![(keypath.trim(), value.clone())]);
-    set_keypath(&mut fm, keypath, value)?;
-    stamp_provenance(&mut fm);
+        let top_level =
+            (!keypath.trim().contains('.')).then(|| vec![(keypath.trim(), value.clone())]);
+        set_keypath(&mut fm, keypath, value)?;
+        stamp_provenance(&mut fm);
 
-    let out = rewrite_note(&text, &fm, &body, top_level, &|b| Ok(b.to_string()))?;
-    write_atomic(&note_path, &out)?;
-    record_audit(vault, "set", &format!("{} {}", rel_path, keypath))?;
+        let out = rewrite_note(&text, &fm, &body, top_level, &|b| Ok(b.to_string()))?;
+        write_atomic(&note_path, &out)?;
+        warn_record_audit(vault, "set", &format!("{} {}", rel_path, keypath));
+    }
     sync_index(vault);
 
     Ok(())
@@ -310,30 +330,30 @@ pub fn append_section_in_note(
     heading: &str,
     content_to_append: &str,
 ) -> Result<()> {
-    reject_control_chars("Note path", rel_path)?;
+    validate_note_ref_for_write(vault, rel_path)?;
     ensure_valid_heading(heading)?;
-    ensure_writable_note_path(vault, rel_path, None)?;
-    let _lock = VaultLock::acquire(vault)?;
+    {
+        let _lock = VaultLock::acquire(vault)?;
 
-    // A missing note is created in one atomic write; an ambiguous one is an error.
-    match resolve_note_file_optional_unique(vault, rel_path)? {
-        Some(note_path) => {
-            ensure_writable_note_path(vault, rel_path, Some(&note_path))?;
-            let text = read_note_utf8(&note_path)?;
-            let (mut fm, body) = parse_frontmatter(&text).with_context(|| {
-                format!("Note '{}' has invalid frontmatter", note_path.display())
-            })?;
-            stamp_provenance(&mut fm);
-            let edit = |b: &str| Ok(appended_body(b, heading, content_to_append));
-            let out = rewrite_note(&text, &fm, &body, Some(Vec::new()), &edit)?;
-            write_atomic(&note_path, &out)?;
-        }
-        None => {
-            create_note_with_section(vault, rel_path, heading, content_to_append)?;
-        }
+        // A missing note is created in one atomic write; an ambiguous one is an error.
+        let audit_rel = match resolve_note_file_optional_unique(vault, rel_path)? {
+            Some(note_path) => {
+                ensure_writable_note_path(vault, rel_path, Some(&note_path))?;
+                let text = read_note_utf8(&note_path)?;
+                let (mut fm, body) = parse_frontmatter(&text).with_context(|| {
+                    format!("Note '{}' has invalid frontmatter", note_path.display())
+                })?;
+                stamp_provenance(&mut fm);
+                let edit = |b: &str| Ok(appended_body(b, heading, content_to_append));
+                let out = rewrite_note(&text, &fm, &body, Some(Vec::new()), &edit)?;
+                write_atomic(&note_path, &out)?;
+                rel_path.to_string()
+            }
+            None => create_note_with_section(vault, rel_path, heading, content_to_append)?,
+        };
+
+        warn_record_audit(vault, "append", &format!("{} #{}", audit_rel, heading));
     }
-
-    record_audit(vault, "append", &format!("{} #{}", rel_path, heading))?;
     sync_index(vault);
 
     Ok(())
@@ -343,18 +363,9 @@ pub fn read_daily_note(vault: &Path, date_opt: Option<&str>) -> Result<(String, 
     let date_str = match date_opt {
         Some(d) if !d.trim().is_empty() => {
             let d = d.trim();
-            let well_formed = d.len() == 10
-                && d.as_bytes()[4] == b'-'
-                && d.as_bytes()[7] == b'-'
-                && d.bytes().enumerate().all(|(i, b)| {
-                    if i == 4 || i == 7 {
-                        b == b'-'
-                    } else {
-                        b.is_ascii_digit()
-                    }
-                });
-            if !well_formed {
-                bail!("Invalid date '{}': expected YYYY-MM-DD", d);
+            let valid = d.len() == 10 && NaiveDate::parse_from_str(d, "%Y-%m-%d").is_ok();
+            if !valid {
+                bail!("Invalid date '{}': expected valid calendar YYYY-MM-DD", d);
             }
             d.to_string()
         }
@@ -467,7 +478,10 @@ fn rewrite_note(
         }
     }
     // mimodept: nested frontmatter keypaths lose YAML comments/order <- serde_yaml roundtrip fallback -> when users report comment loss on nested map edits
-    Ok(restore_eol(text, dump_frontmatter(fm, &edit(parsed_body)?)))
+    Ok(restore_eol(
+        text,
+        dump_frontmatter(fm, &edit(parsed_body)?)?,
+    ))
 }
 
 /// Creates a note that does not exist yet, seeded with its frontmatter, the
@@ -477,28 +491,22 @@ fn create_note_with_section(
     rel_path: &str,
     heading: &str,
     content_to_append: &str,
-) -> Result<PathBuf> {
+) -> Result<String> {
     ensure_writable_note_path(vault, rel_path, None)?;
-    let rel = if rel_path.trim().ends_with(".md") {
-        rel_path.trim().to_string()
-    } else {
-        format!("{}.md", rel_path.trim())
-    };
-    let target =
-        contained_path(vault, &rel).with_context(|| format!("Path '{}' escapes the vault", rel))?;
-    ensure_writable_note_path(vault, rel_path, Some(&target))?;
+    let target = resolve_vault_write_path(vault, rel_path, WriteTargetKind::MarkdownOnly)?;
+    ensure_writable_note_path(vault, &target.rel_path, Some(&target.abs_path))?;
 
     let seed = format!(
         "# {}\n\n{}\n\n{}\n",
-        rel_stem(&rel),
+        rel_stem(&target.rel_path),
         normalize_section_heading(heading),
         content_to_append.trim_end()
     );
-    let healed = auto_heal_frontmatter(&seed, &rel)?;
-    write_atomic(&target, &healed)?;
-    register_in_parent_moc_if_present(vault, &rel)?;
+    let healed = auto_heal_frontmatter(&seed, &target.rel_path)?;
+    write_atomic(&target.abs_path, &healed)?;
+    warn_parent_moc_registration(vault, &target.rel_path);
 
-    Ok(target)
+    Ok(target.rel_path)
 }
 
 /// Registers a newly created domain note into its existing parent MOC so that
@@ -527,8 +535,8 @@ fn register_in_parent_moc_if_present(vault: &Path, rel_path: &str) -> Result<()>
     let Some(moc_path) = contained_path(vault, parent_moc_rel).filter(|p| p.is_file()) else {
         return Ok(());
     };
-    let mut moc_text = read_note_utf8(&moc_path)?;
-    let unfenced_lower = strip_fenced_code(&moc_text).to_lowercase();
+    let moc_text = read_note_utf8(&moc_path)?;
+    let unfenced_lower = strip_inline_code(&strip_fenced_code(&moc_text)).to_lowercase();
     let rel_no_md = clean.strip_suffix(".md").unwrap_or(&clean);
     let stem = Path::new(&clean)
         .file_stem()
@@ -544,11 +552,13 @@ fn register_in_parent_moc_if_present(vault: &Path, rel_path: &str) -> Result<()>
         return Ok(());
     }
 
-    if !moc_text.ends_with('\n') {
-        moc_text.push('\n');
+    let mut updated = moc_text.clone();
+    if !updated.ends_with('\n') {
+        updated.push('\n');
     }
-    moc_text.push_str(&format!("- [[{}]]\n", rel_no_md));
-    write_atomic(&moc_path, &moc_text)
+    updated.push_str(&format!("- [[{}]]\n", rel_no_md));
+    let out = restore_eol(&moc_text, updated);
+    write_atomic(&moc_path, &out)
 }
 
 /// `## Heading` derived from a caller-supplied heading of any depth.
@@ -577,14 +587,19 @@ fn stamp_provenance(fm: &mut Value) {
 }
 
 /// Writes the mutation ledger line. Caller holds the vault lock.
-fn record_audit(vault: &Path, action: &str, target: &str) -> Result<()> {
-    append_work_log_inner(
+/// Non-fatal after the primary write has already committed so retries cannot duplicate writes.
+fn warn_record_audit(vault: &Path, action: &str, target: &str) {
+    if let Err(err) = append_work_log_inner(
         vault,
         AUDIT_PROJECT,
         &format!("{} {} -> exit 0", action, target),
         None,
-    )?;
-    Ok(())
+    ) {
+        eprintln!(
+            "⚠ Mutation '{}' on '{}' committed, but audit log append failed: {:#}",
+            action, target, err
+        );
+    }
 }
 
 /// Refreshes the projection after a mutation has already been committed to disk.
@@ -612,14 +627,11 @@ fn set_keypath(fm: &mut Value, keypath: &str, value: Value) -> Result<()> {
         }
     }
 
-    let segments: Vec<&str> = trimmed
-        .split('.')
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .collect();
-    if segments.is_empty() {
-        bail!("Empty keypath");
+    let raw_segments: Vec<&str> = trimmed.split('.').collect();
+    if raw_segments.iter().any(|s| s.trim().is_empty()) {
+        bail!("Invalid keypath '{}': empty segment", keypath);
     }
+    let segments: Vec<&str> = raw_segments.into_iter().map(|s| s.trim()).collect();
 
     let mut cursor = fm;
     for segment in &segments[..segments.len() - 1] {
@@ -646,11 +658,17 @@ fn set_keypath(fm: &mut Value, keypath: &str, value: Value) -> Result<()> {
 /// instead of being silently rewritten; a quoted value (`"123"`) is the string
 /// inside the quotes.
 fn parse_scalar(raw: &str) -> Value {
-    let quoted = raw.len() >= 2
-        && ((raw.starts_with('"') && raw.ends_with('"'))
-            || (raw.starts_with('\'') && raw.ends_with('\'')));
-    if quoted {
-        return json!(&raw[1..raw.len() - 1]);
+    if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
+        if let Ok(unquoted) = serde_json::from_str::<String>(raw) {
+            return Value::String(unquoted);
+        }
+        return json!(raw);
+    }
+    if raw.len() >= 2 && raw.starts_with('\'') && raw.ends_with('\'') {
+        if let Ok(unquoted) = serde_yaml::from_str::<String>(raw) {
+            return Value::String(unquoted);
+        }
+        return json!(raw);
     }
     if raw == "null" {
         return Value::Null;
@@ -671,14 +689,19 @@ fn parse_scalar(raw: &str) -> Value {
     if let Ok(flag) = raw.parse::<bool>() {
         return json!(flag);
     }
-    let looks_structured = (raw.starts_with('[') && raw.ends_with(']'))
-        || (raw.starts_with('{') && raw.ends_with('}'));
+    let looks_structured = !raw.starts_with("[[")
+        && ((raw.starts_with('[') && raw.ends_with(']'))
+            || (raw.starts_with('{') && raw.ends_with('}')));
     if looks_structured {
         if let Ok(parsed) = serde_json::from_str::<Value>(raw) {
             return parsed;
         }
-        if let Ok(parsed) = serde_yaml::from_str::<Value>(raw) {
-            return parsed;
+        let looks_like_yaml_collection = (raw.starts_with('[') && raw.contains(','))
+            || (raw.starts_with('{') && raw.contains(':'));
+        if looks_like_yaml_collection {
+            if let Ok(parsed) = serde_yaml::from_str::<Value>(raw) {
+                return parsed;
+            }
         }
     }
     json!(raw)

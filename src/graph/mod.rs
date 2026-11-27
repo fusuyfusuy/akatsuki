@@ -1,12 +1,13 @@
 //! Knowledge graph, blast radius calculation, map traversal, and contract extraction.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
+use crate::constants::{DOMAIN_SERVICES_CATALOG, MAX_MAP_NODES};
 use crate::index::{extract_target_stem, open_synced_db};
 use crate::storage::{parse_frontmatter, read_note_utf8, resolve_note_file_unique};
 
@@ -51,9 +52,10 @@ pub struct ServiceItem {
     pub rel_path: String,
 }
 
-/// Edges leaving a note: by root-level `<stem>.md` or by any indexed note with that stem.
-const DOWNSTREAM_SQL: &str = "SELECT target_stem, relation_type FROM relations \
-     WHERE source_rel = ?1 OR source_rel IN (SELECT rel_path FROM entities WHERE stem = ?2)";
+/// Edges leaving a note: by explicit relative path or by any indexed note with that stem.
+const DOWNSTREAM_SQL: &str = "SELECT DISTINCT target_stem, relation_type FROM relations \
+     WHERE source_rel = ?1 \
+        OR (?3 = 0 AND source_rel IN (SELECT rel_path FROM entities WHERE stem = ?2))";
 
 /// Vault-relative path of a stem, falling back to `{stem}.md` for unindexed notes.
 /// Duplicate stems resolve to the lexicographically first path.
@@ -71,10 +73,103 @@ fn resolve_stem_rel_path(con: &Connection, stem: &str) -> Result<String> {
         .unwrap_or_else(|| format!("{}.md", stem)))
 }
 
+fn target_rel_override(con: &Connection, target: &str) -> Result<Option<String>> {
+    let trimmed = target.trim().trim_start_matches('/').replace('\\', "/");
+    if !trimmed.contains('/') {
+        return Ok(None);
+    }
+    let candidate = if trimmed.ends_with(".md") {
+        trimmed
+    } else {
+        format!("{}.md", trimmed)
+    };
+    let found: Option<String> = con
+        .query_row(
+            "SELECT rel_path FROM entities WHERE rel_path = ?1 COLLATE NOCASE LIMIT 1",
+            params![candidate],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(Some(found.unwrap_or(candidate)))
+}
+
+fn indexed_entity_exists(con: &Connection, stem: &str, explicit_rel: Option<&str>) -> Result<bool> {
+    if let Some(rel) = explicit_rel {
+        return Ok(con.query_row(
+            "SELECT EXISTS(SELECT 1 FROM entities WHERE rel_path = ?1 COLLATE NOCASE)",
+            params![rel],
+            |r| r.get(0),
+        )?);
+    }
+    Ok(con.query_row(
+        "SELECT EXISTS(SELECT 1 FROM entities WHERE stem = ?1)",
+        params![stem],
+        |r| r.get(0),
+    )?)
+}
+
+fn query_boundary_sinks(
+    con: &Connection,
+    stem: &str,
+    explicit_rel: Option<&str>,
+) -> Result<Vec<ServiceItem>> {
+    if let Some(rel) = explicit_rel {
+        let mut stmt = con.prepare_cached(
+            "SELECT DISTINCT name, container_prefix, ports, host, network, rel_path FROM services \
+             WHERE rel_path = ?1 COLLATE NOCASE \
+                OR (rel_path = ?2 AND (name = ?3 OR container_prefix = ?3))",
+        )?;
+        let rows = stmt
+            .query_map(params![rel, DOMAIN_SERVICES_CATALOG, stem], |r| {
+                Ok(ServiceItem {
+                    name: r.get(0)?,
+                    container_prefix: r.get(1)?,
+                    ports: r.get(2)?,
+                    host: r.get(3)?,
+                    network: r.get(4)?,
+                    rel_path: r.get(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        return Ok(rows);
+    }
+
+    let escaped_stem = escape_like(stem);
+    let exact_rel = format!("{}.md", stem);
+    let sink_rel = format!("%/{}.md", escaped_stem);
+    let mut stmt = con.prepare_cached(
+        "SELECT DISTINCT name, container_prefix, ports, host, network, rel_path FROM services \
+         WHERE name = ?1 OR container_prefix = ?1 \
+            OR ((rel_path = ?3 OR rel_path LIKE ?2 ESCAPE '\\') \
+                AND rel_path != ?4)",
+    )?;
+    let rows = stmt
+        .query_map(
+            params![stem, sink_rel, exact_rel, DOMAIN_SERVICES_CATALOG],
+            |r| {
+                Ok(ServiceItem {
+                    name: r.get(0)?,
+                    container_prefix: r.get(1)?,
+                    ports: r.get(2)?,
+                    host: r.get(3)?,
+                    network: r.get(4)?,
+                    rel_path: r.get(5)?,
+                })
+            },
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
 /// Computes the blast radius of `stem` against an already-reconciled index.
-fn blast_radius_with(con: &Connection, stem: &str) -> Result<BlastRadius> {
-    let mut stmt_up =
-        con.prepare("SELECT source_rel, relation_type FROM relations WHERE target_stem = ?1")?;
+fn blast_radius_with(
+    con: &Connection,
+    stem: &str,
+    explicit_rel: Option<&str>,
+) -> Result<BlastRadius> {
+    let mut stmt_up = con.prepare(
+        "SELECT DISTINCT source_rel, relation_type FROM relations WHERE target_stem = ?1",
+    )?;
     let upstream: Vec<UpstreamRef> = stmt_up
         .query_map(params![stem], |r| {
             Ok(UpstreamRef {
@@ -84,11 +179,13 @@ fn blast_radius_with(con: &Connection, stem: &str) -> Result<BlastRadius> {
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
-    let escaped_stem = escape_like(stem);
-    let exact_rel = format!("{}.md", stem);
+    let (source_rel_arg, exact_flag) = match explicit_rel {
+        Some(rel) => (rel.to_string(), 1i64),
+        None => (format!("{}.md", stem), 0i64),
+    };
     let mut stmt_down = con.prepare(DOWNSTREAM_SQL)?;
     let downstream: Vec<DownstreamRef> = stmt_down
-        .query_map(params![exact_rel, stem], |r| {
+        .query_map(params![source_rel_arg, stem, exact_flag], |r| {
             Ok(DownstreamRef {
                 target_stem: r.get(0)?,
                 relation_type: r.get(1)?,
@@ -96,23 +193,13 @@ fn blast_radius_with(con: &Connection, stem: &str) -> Result<BlastRadius> {
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
-    let sink_rel = format!("%/{}.md", escaped_stem);
-    let mut stmt_svc = con.prepare(
-        "SELECT name, container_prefix, ports, host, network, rel_path FROM services \
-         WHERE name = ?1 OR container_prefix = ?1 OR rel_path = ?3 OR rel_path LIKE ?2 ESCAPE '\\'",
-    )?;
-    let boundary_sinks: Vec<ServiceItem> = stmt_svc
-        .query_map(params![stem, sink_rel, exact_rel], |r| {
-            Ok(ServiceItem {
-                name: r.get(0)?,
-                container_prefix: r.get(1)?,
-                ports: r.get(2)?,
-                host: r.get(3)?,
-                network: r.get(4)?,
-                rel_path: r.get(5)?,
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut seen_sinks: HashSet<(String, String)> = HashSet::new();
+    let mut boundary_sinks = Vec::new();
+    for item in query_boundary_sinks(con, stem, explicit_rel)? {
+        if seen_sinks.insert((item.name.clone(), item.rel_path.clone())) {
+            boundary_sinks.push(item);
+        }
+    }
 
     Ok(BlastRadius {
         target: stem.to_string(),
@@ -125,13 +212,13 @@ fn blast_radius_with(con: &Connection, stem: &str) -> Result<BlastRadius> {
 /// Calculates upstream dependents, downstream dependencies, and boundary sinks.
 pub fn calculate_blast_radius(vault: &Path, target: &str) -> Result<BlastRadius> {
     let con = open_synced_db(vault)?;
+    let explicit_rel = target_rel_override(&con, target)?;
     let stem = extract_target_stem(target);
-    let radius = blast_radius_with(&con, &stem)?;
-    let known: bool = con.query_row(
-        "SELECT EXISTS(SELECT 1 FROM entities WHERE stem = ?1)",
-        params![stem],
-        |r| r.get(0),
-    )?;
+    let known = indexed_entity_exists(&con, &stem, explicit_rel.as_deref())?;
+    if explicit_rel.is_some() && !known {
+        anyhow::bail!("Target path '{}' not found in vault index", target);
+    }
+    let radius = blast_radius_with(&con, &stem, explicit_rel.as_deref())?;
     if !known && radius.upstream.is_empty() && radius.boundary_sinks.is_empty() {
         anyhow::bail!(
             "Target '{}' not found: no indexed note, inbound link or service",
@@ -241,13 +328,15 @@ pub fn extract_contract(vault: &Path, note_query: &str) -> Result<NoteContract> 
         .map(|(n, p)| format!("{}: {}", n, p))
         .collect();
 
-    let mut stmt_up = con.prepare("SELECT source_rel FROM relations WHERE target_stem = ?1")?;
+    let mut stmt_up =
+        con.prepare("SELECT DISTINCT source_rel FROM relations WHERE target_stem = ?1")?;
     let dependents: Vec<String> = stmt_up
         .query_map(params![stem], |r| r.get(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
-    let mut stmt_rel =
-        con.prepare("SELECT relation_type, target_stem FROM relations WHERE source_rel = ?1")?;
+    let mut stmt_rel = con.prepare(
+        "SELECT DISTINCT relation_type, target_stem FROM relations WHERE source_rel = ?1",
+    )?;
     let relations: Vec<NoteRelation> = stmt_rel
         .query_map(params![rel_path], |r| {
             Ok(NoteRelation {
@@ -259,12 +348,13 @@ pub fn extract_contract(vault: &Path, note_query: &str) -> Result<NoteContract> 
     let dependencies: Vec<String> = relations.iter().map(|r| r.target.clone()).collect();
 
     let mut stmt_inv =
-        con.prepare("SELECT invariant_text FROM invariants WHERE source_rel = ?1")?;
+        con.prepare("SELECT DISTINCT invariant_text FROM invariants WHERE source_rel = ?1")?;
     let invariants: Vec<String> = stmt_inv
         .query_map(params![rel_path], |r| r.get(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
-    let mut stmt = con.prepare("SELECT command FROM verifications WHERE source_rel = ?1")?;
+    let mut stmt =
+        con.prepare("SELECT DISTINCT command FROM verifications WHERE source_rel = ?1")?;
     let verifications: Vec<String> = stmt
         .query_map(params![rel_path], |r| r.get(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -315,6 +405,8 @@ struct MapPayloadJson<'a> {
     rel_path: String,
     depth: usize,
     direction: &'a str,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    truncated: bool,
     downstream: &'a [TreeNode],
     upstream: &'a [TreeNode],
     boundary_sinks: &'a [MapSink],
@@ -327,52 +419,102 @@ pub struct MapPayload {
     pub text: String,
 }
 
+struct TraversalBudget<'a> {
+    remaining_nodes: usize,
+    truncated: bool,
+    seen_depth: HashMap<String, usize>,
+    edge_cache: &'a mut HashMap<String, Vec<(String, String)>>,
+    rel_cache: &'a mut HashMap<String, String>,
+}
+
+fn resolve_stem_rel_path_cached(
+    con: &Connection,
+    stem: &str,
+    cache: &mut HashMap<String, String>,
+) -> Result<String> {
+    let key = stem.to_lowercase();
+    if let Some(rel) = cache.get(&key) {
+        return Ok(rel.clone());
+    }
+    let rel = resolve_stem_rel_path(con, stem)?;
+    cache.insert(key, rel.clone());
+    Ok(rel)
+}
+
 /// Children reachable from `stem` by declared dependencies, up to `max_depth`.
 fn traverse_down(
     con: &Connection,
     stem: &str,
+    explicit_rel: Option<&str>,
     current_depth: usize,
     max_depth: usize,
     ancestors: &[String],
-    edge_cache: &mut HashMap<String, Vec<(String, String)>>,
+    budget: &mut TraversalBudget<'_>,
 ) -> Result<Vec<TreeNode>> {
     if current_depth >= max_depth {
         return Ok(Vec::new());
     }
 
-    let key = stem.to_lowercase();
-    let rows = if let Some(cached) = edge_cache.get(&key) {
+    let key = explicit_rel
+        .map(|r| format!("rel:{}", r.to_lowercase()))
+        .unwrap_or_else(|| stem.to_lowercase());
+    let rows = if let Some(cached) = budget.edge_cache.get(&key) {
         cached.clone()
     } else {
-        let exact_rel = format!("{}.md", stem);
+        let (rel_arg, exact_flag) = match explicit_rel {
+            Some(rel) => (rel.to_string(), 1i64),
+            None => (format!("{}.md", stem), 0i64),
+        };
         let mut stmt = con.prepare_cached(DOWNSTREAM_SQL)?;
         let fetched: Vec<(String, String)> = stmt
-            .query_map(params![exact_rel, stem], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .query_map(params![rel_arg, stem, exact_flag], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        edge_cache.insert(key, fetched.clone());
+        budget.edge_cache.insert(key, fetched.clone());
         fetched
     };
 
+    if budget.remaining_nodes == 0 {
+        if !rows.is_empty() {
+            budget.truncated = true;
+        }
+        return Ok(Vec::new());
+    }
+
     let mut children = Vec::with_capacity(rows.len());
     for (child_stem, relation_type) in rows {
+        if budget.remaining_nodes == 0 {
+            budget.truncated = true;
+            break;
+        }
+        budget.remaining_nodes -= 1;
+
         let cycle = ancestors
             .iter()
             .any(|a| a.eq_ignore_ascii_case(&child_stem));
         let mut nested = Vec::new();
-        if !cycle {
-            let mut path = ancestors.to_vec();
-            path.push(child_stem.clone());
-            nested = traverse_down(
-                con,
-                &child_stem,
-                current_depth + 1,
-                max_depth,
-                &path,
-                edge_cache,
-            )?;
+        let next_depth = current_depth + 1;
+        if !cycle && next_depth < max_depth {
+            let child_rem = max_depth - next_depth;
+            let child_key = child_stem.to_lowercase();
+            let covered = budget
+                .seen_depth
+                .get(&child_key)
+                .is_some_and(|&prev| prev >= child_rem);
+            if !covered {
+                let mut path = ancestors.to_vec();
+                path.push(child_stem.clone());
+                let had_budget = budget.remaining_nodes > 0;
+                nested =
+                    traverse_down(con, &child_stem, None, next_depth, max_depth, &path, budget)?;
+                if had_budget {
+                    budget.seen_depth.insert(child_key, child_rem);
+                }
+            }
         }
         children.push(TreeNode {
-            rel_path: resolve_stem_rel_path(con, &child_stem)?,
+            rel_path: resolve_stem_rel_path_cached(con, &child_stem, budget.rel_cache)?,
             stem: child_stem,
             rel_type: relation_type,
             cycle,
@@ -389,44 +531,63 @@ fn traverse_up(
     current_depth: usize,
     max_depth: usize,
     ancestors: &[String],
-    edge_cache: &mut HashMap<String, Vec<(String, String)>>,
+    budget: &mut TraversalBudget<'_>,
 ) -> Result<Vec<TreeNode>> {
     if current_depth >= max_depth {
         return Ok(Vec::new());
     }
 
     let key = stem.to_lowercase();
-    let rows = if let Some(cached) = edge_cache.get(&key) {
+    let rows = if let Some(cached) = budget.edge_cache.get(&key) {
         cached.clone()
     } else {
         let mut stmt = con.prepare_cached(
-            "SELECT source_rel, relation_type FROM relations WHERE target_stem = ?1",
+            "SELECT DISTINCT source_rel, relation_type FROM relations WHERE target_stem = ?1",
         )?;
         let fetched: Vec<(String, String)> = stmt
             .query_map(params![stem], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        edge_cache.insert(key, fetched.clone());
+        budget.edge_cache.insert(key, fetched.clone());
         fetched
     };
 
+    if budget.remaining_nodes == 0 {
+        if !rows.is_empty() {
+            budget.truncated = true;
+        }
+        return Ok(Vec::new());
+    }
+
     let mut children = Vec::with_capacity(rows.len());
     for (source_rel, relation_type) in rows {
+        if budget.remaining_nodes == 0 {
+            budget.truncated = true;
+            break;
+        }
+        budget.remaining_nodes -= 1;
+
         let child_stem = extract_target_stem(&source_rel);
         let cycle = ancestors
             .iter()
             .any(|a| a.eq_ignore_ascii_case(&child_stem));
         let mut nested = Vec::new();
-        if !cycle {
-            let mut path = ancestors.to_vec();
-            path.push(child_stem.clone());
-            nested = traverse_up(
-                con,
-                &child_stem,
-                current_depth + 1,
-                max_depth,
-                &path,
-                edge_cache,
-            )?;
+        let next_depth = current_depth + 1;
+        if !cycle && next_depth < max_depth {
+            let child_rem = max_depth - next_depth;
+            let child_key = child_stem.to_lowercase();
+            let covered = budget
+                .seen_depth
+                .get(&child_key)
+                .is_some_and(|&prev| prev >= child_rem);
+            if !covered {
+                let mut path = ancestors.to_vec();
+                path.push(child_stem.clone());
+                let had_budget = budget.remaining_nodes > 0;
+                nested = traverse_up(con, &child_stem, next_depth, max_depth, &path, budget)?;
+                if had_budget {
+                    budget.seen_depth.insert(child_key, child_rem);
+                }
+            }
         }
         children.push(TreeNode {
             stem: child_stem,
@@ -493,58 +654,80 @@ pub fn traverse_graph(
     };
 
     let con = open_synced_db(vault)?;
+    let explicit_rel = target_rel_override(&con, target)?;
     let stem = extract_target_stem(target);
+    let known = indexed_entity_exists(&con, &stem, explicit_rel.as_deref())?;
+    if explicit_rel.is_some() && !known {
+        anyhow::bail!("Target path '{}' not found in vault index", target);
+    }
     let root = vec![stem.clone()];
 
     let mut down_cache = HashMap::new();
-    let downstream = if direction == "both" || direction == "down" {
-        traverse_down(&con, &stem, 0, depth, &root, &mut down_cache)?
+    let mut rel_cache = HashMap::new();
+    let (downstream, down_truncated) = if direction == "both" || direction == "down" {
+        let mut down_budget = TraversalBudget {
+            remaining_nodes: MAX_MAP_NODES,
+            truncated: false,
+            seen_depth: HashMap::new(),
+            edge_cache: &mut down_cache,
+            rel_cache: &mut rel_cache,
+        };
+        let nodes = traverse_down(
+            &con,
+            &stem,
+            explicit_rel.as_deref(),
+            0,
+            depth,
+            &root,
+            &mut down_budget,
+        )?;
+        (nodes, down_budget.truncated)
     } else {
-        Vec::new()
+        (Vec::new(), false)
     };
 
     let mut up_cache = HashMap::new();
-    let upstream = if direction == "both" || direction == "up" {
-        traverse_up(&con, &stem, 0, depth, &root, &mut up_cache)?
+    let (upstream, up_truncated) = if direction == "both" || direction == "up" {
+        let mut up_budget = TraversalBudget {
+            remaining_nodes: MAX_MAP_NODES,
+            truncated: false,
+            seen_depth: HashMap::new(),
+            edge_cache: &mut up_cache,
+            rel_cache: &mut rel_cache,
+        };
+        let nodes = traverse_up(&con, &stem, 0, depth, &root, &mut up_budget)?;
+        (nodes, up_budget.truncated)
     } else {
-        Vec::new()
+        (Vec::new(), false)
     };
+    let truncated = down_truncated || up_truncated;
 
     let mut stems: BTreeSet<String> = BTreeSet::new();
     stems.insert(stem.clone());
     collect_stems(&downstream, &mut stems);
     collect_stems(&upstream, &mut stems);
 
+    let mut seen_sinks: HashSet<(String, String)> = HashSet::new();
     let mut sinks: Vec<MapSink> = Vec::new();
-    let mut stmt = con.prepare(
-        "SELECT name, ports, host, network, rel_path FROM services \
-         WHERE name = ?1 OR container_prefix = ?1 OR rel_path = ?3 OR rel_path LIKE ?2 ESCAPE '\\'",
-    )?;
     for sink_stem in &stems {
-        let escaped_sink = escape_like(sink_stem);
-        let exact_rel = format!("{}.md", sink_stem);
-        let rows = stmt.query_map(
-            params![sink_stem, format!("%/{}.md", escaped_sink), exact_rel],
-            |r| {
-                Ok(MapSink {
-                    name: r.get(0)?,
-                    ports: r.get(1)?,
-                    host: r.get(2)?,
-                    network: r.get(3)?,
-                    rel_path: r.get(4)?,
-                })
-            },
-        )?;
-        for row in rows {
-            sinks.push(row?);
+        let sink_rel = if sink_stem.eq_ignore_ascii_case(&stem) {
+            explicit_rel.as_deref()
+        } else {
+            None
+        };
+        for item in query_boundary_sinks(&con, sink_stem, sink_rel)? {
+            if seen_sinks.insert((item.name.clone(), item.rel_path.clone())) {
+                sinks.push(MapSink {
+                    name: item.name,
+                    ports: item.ports,
+                    host: item.host,
+                    network: item.network,
+                    rel_path: item.rel_path,
+                });
+            }
         }
     }
 
-    let known: bool = con.query_row(
-        "SELECT EXISTS(SELECT 1 FROM entities WHERE stem = ?1)",
-        params![stem],
-        |r| r.get(0),
-    )?;
     if !known && upstream.is_empty() && downstream.is_empty() && sinks.is_empty() {
         anyhow::bail!(
             "Target '{}' not found: no indexed note, link or service",
@@ -552,11 +735,13 @@ pub fn traverse_graph(
         );
     }
 
+    let fallback_rel = resolve_stem_rel_path_cached(&con, &stem, &mut rel_cache)?;
     let payload = serde_json::to_value(MapPayloadJson {
         target: &stem,
-        rel_path: resolve_stem_rel_path(&con, &stem)?,
+        rel_path: explicit_rel.unwrap_or(fallback_rel),
         depth,
         direction: &direction,
+        truncated,
         downstream: &downstream,
         upstream: &upstream,
         boundary_sinks: &sinks,
@@ -566,6 +751,12 @@ pub fn traverse_graph(
         "# 🗺️ Knowledge Map: `{}` (depth: {}, direction: {})\n",
         stem, depth, direction
     )];
+    if truncated {
+        out.push(format!(
+            "*(Traversal capped at {} nodes per direction; lower depth or focus a sub-node.)*\n",
+            MAX_MAP_NODES
+        ));
+    }
 
     if direction == "both" || direction == "down" {
         out.push("## ⬇️ Downstream Dependencies (Required by Target)".to_string());

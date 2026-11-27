@@ -9,14 +9,32 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::storage::{body_after_frontmatter, parse_frontmatter, strip_fenced_code};
+use crate::constants::IGNORED_VAULT_DIRS;
+use crate::storage::{
+    body_after_frontmatter, extract_fenced_blocks, extract_section_from_body, parse_frontmatter,
+    read_note_utf8, strip_fenced_code, strip_inline_code,
+};
 
-/// Renders a YAML scalar or collection as the text stored in a relation/invariant row.
+/// Renders a YAML scalar as text for relation/invariant rows. Returns `None` for
+/// nested objects/arrays without an explicit string `target`.
 fn scalar_text(value: &Value) -> String {
     match value {
         Value::String(s) => s.trim().to_string(),
         Value::Null => String::new(),
+        Value::Number(n) => n.to_string(),
+        Value::Bool(b) => b.to_string(),
         other => other.to_string(),
+    }
+}
+
+fn relation_target_text(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) => Some(s.trim().to_string()),
+        Value::Object(map) => map
+            .get("target")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string()),
+        _ => None,
     }
 }
 
@@ -48,20 +66,15 @@ pub fn extract_target_stem(raw: &str) -> String {
 }
 
 /// Parses wikilinks from note body, extracting target note stems.
-/// Escaped wikilinks (`\[[x]]`) and wikilinks inside code fences are ignored as documentation.
+/// Escaped wikilinks (`\[[x]]`) and wikilinks inside code fences/inline code are ignored.
 pub fn parse_wikilinks(body: &str) -> Vec<String> {
-    use std::sync::OnceLock;
-    static INLINE_RE: OnceLock<Regex> = OnceLock::new();
-    static RE: OnceLock<Regex> = OnceLock::new();
-
-    let inline_re =
-        INLINE_RE.get_or_init(|| Regex::new(r"`+[^`\n]+`+").expect("valid inline regex"));
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     let wikilink_re = RE.get_or_init(|| {
-        Regex::new(r"\[\[([^\]\|]+)(?:\|[^\]]+)?\]\]").expect("valid wikilink regex")
+        Regex::new(r"\[\[([^\]\|\[\r\n]+)(?:\|[^\]\r\n]+)?\]\]").expect("valid wikilink regex")
     });
 
     let without_fences = strip_fenced_code(body);
-    let clean = inline_re.replace_all(&without_fences, "");
+    let clean = strip_inline_code(&without_fences);
 
     let mut targets = Vec::new();
     for caps in wikilink_re.captures_iter(&clean) {
@@ -93,6 +106,8 @@ pub struct SyncReport {
     pub unchanged: usize,
     pub total: usize,
     pub parse_errors: Vec<String>,
+    #[serde(skip)]
+    pub parse_error_rels: HashSet<String>,
     pub vectors: Option<String>,
     pub duration_ms: f64,
 }
@@ -131,7 +146,7 @@ pub fn open_synced_db(vault: &Path) -> Result<Connection> {
 }
 
 /// Bumped whenever the projection's shape changes; a mismatch rebuilds the cache.
-const SCHEMA_VERSION: &str = "0.2.4";
+const SCHEMA_VERSION: &str = "0.2.5";
 
 fn stored_schema_version(con: &Connection) -> Result<Option<String>> {
     Ok(con
@@ -149,10 +164,13 @@ fn stored_schema_version(con: &Connection) -> Result<Option<String>> {
 /// in one IMMEDIATE transaction so a concurrent process never observes (or is
 /// left with) a half-built schema. A warm, current cache takes no write lock.
 fn init_tables(con: &Connection) -> Result<()> {
-    con.execute_batch("CREATE TABLE IF NOT EXISTS schema_meta (key TEXT PRIMARY KEY, val TEXT);")?;
-
-    if stored_schema_version(con)?.as_deref() == Some(SCHEMA_VERSION) {
-        return create_tables(con);
+    let has_meta: bool = con.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_meta')",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_meta && stored_schema_version(con)?.as_deref() == Some(SCHEMA_VERSION) {
+        return Ok(());
     }
 
     con.execute_batch("BEGIN IMMEDIATE")?;
@@ -170,6 +188,7 @@ fn init_tables(con: &Connection) -> Result<()> {
 /// Runs inside the IMMEDIATE transaction opened by `init_tables`; re-checks the
 /// version because another process may have rebuilt while this one waited.
 fn rebuild_schema(con: &Connection) -> Result<()> {
+    con.execute_batch("CREATE TABLE IF NOT EXISTS schema_meta (key TEXT PRIMARY KEY, val TEXT);")?;
     if stored_schema_version(con)?.as_deref() != Some(SCHEMA_VERSION) {
         con.execute_batch(
             r#"
@@ -198,7 +217,8 @@ fn create_tables(con: &Connection) -> Result<()> {
             rel_path TEXT PRIMARY KEY,
             blake3_hash TEXT NOT NULL,
             size INTEGER NOT NULL,
-            indexed_at TEXT NOT NULL
+            indexed_at TEXT NOT NULL,
+            fts_rowid INTEGER
         );
 
         CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(
@@ -246,11 +266,6 @@ fn create_tables(con: &Connection) -> Result<()> {
             relation_type TEXT
         );
 
-        CREATE INDEX IF NOT EXISTS idx_entities_stem ON entities(stem COLLATE NOCASE);
-        CREATE INDEX IF NOT EXISTS idx_relations_target ON relations(target_stem COLLATE NOCASE);
-        CREATE INDEX IF NOT EXISTS idx_relations_source ON relations(source_rel);
-        CREATE INDEX IF NOT EXISTS idx_services_rel ON services(rel_path);
-
         CREATE TABLE IF NOT EXISTS invariants (
             source_rel TEXT,
             invariant_text TEXT
@@ -277,7 +292,7 @@ fn create_tables(con: &Connection) -> Result<()> {
             dim INTEGER NOT NULL
         );
 
-        CREATE INDEX IF NOT EXISTS idx_entities_stem ON entities(stem);
+        CREATE INDEX IF NOT EXISTS idx_entities_stem ON entities(stem COLLATE NOCASE);
         CREATE INDEX IF NOT EXISTS idx_entities_title ON entities(title);
         CREATE INDEX IF NOT EXISTS idx_entities_type ON entities(type);
         CREATE INDEX IF NOT EXISTS idx_invariants_source ON invariants(source_rel);
@@ -288,7 +303,7 @@ fn create_tables(con: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS idx_note_vectors_domain ON note_vectors(domain);
         CREATE INDEX IF NOT EXISTS idx_note_vectors_stem ON note_vectors(stem);
         CREATE INDEX IF NOT EXISTS idx_relations_source ON relations(source_rel);
-        CREATE INDEX IF NOT EXISTS idx_relations_target ON relations(target_stem);
+        CREATE INDEX IF NOT EXISTS idx_relations_target ON relations(target_stem COLLATE NOCASE);
         "#,
     )?;
 
@@ -300,7 +315,7 @@ struct ScannedFile {
     rel_path: String,
     hash: String,
     size: usize,
-    content: String,
+    content: Option<String>,
 }
 
 pub fn sync_vault_index(vault: &Path, con: &mut Connection) -> Result<SyncReport> {
@@ -331,10 +346,13 @@ fn insert_relation(
     Ok(())
 }
 
-fn load_indexed_hashes(con: &Connection) -> Result<HashMap<String, String>> {
-    let mut stmt = con.prepare("SELECT rel_path, blake3_hash FROM file_meta")?;
+fn load_indexed_meta(con: &Connection) -> Result<HashMap<String, (String, Option<i64>)>> {
+    let mut stmt = con.prepare("SELECT rel_path, blake3_hash, fts_rowid FROM file_meta")?;
     let rows = stmt.query_map([], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        Ok((
+            row.get::<_, String>(0)?,
+            (row.get::<_, String>(1)?, row.get::<_, Option<i64>>(2)?),
+        ))
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
@@ -345,8 +363,15 @@ fn indexed_vector_paths(con: &Connection) -> Result<HashSet<String>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-fn delete_note_projections(tx: &Connection, rel: &str, clear_fts: bool) -> Result<()> {
-    if clear_fts {
+fn delete_note_projections(
+    tx: &Connection,
+    rel: &str,
+    prior_fts_rowid: Option<i64>,
+    clear_fts_fallback: bool,
+) -> Result<()> {
+    if let Some(rowid) = prior_fts_rowid {
+        tx.execute("DELETE FROM notes_fts WHERE rowid = ?1", params![rowid])?;
+    } else if clear_fts_fallback {
         tx.execute("DELETE FROM notes_fts WHERE rel_path = ?1", params![rel])?;
     }
     tx.execute("DELETE FROM note_vectors WHERE rel_path = ?1", params![rel])?;
@@ -361,27 +386,27 @@ fn delete_note_projections(tx: &Connection, rel: &str, clear_fts: bool) -> Resul
     Ok(())
 }
 
-fn sync_vault_index_with(vault: &Path, con: &mut Connection, apply: bool) -> Result<SyncReport> {
-    let t0 = std::time::Instant::now();
+struct VaultScan {
+    current_map: HashMap<String, ScannedFile>,
+    read_errors: HashMap<String, String>,
+    protected: Vec<String>,
+    walk_errors: Vec<String>,
+    walk_error_rels: HashSet<String>,
+}
 
-    // 1. Gather all existing indexed hashes
-    let indexed_hashes = load_indexed_hashes(con)?;
-
-    // 2. Discover markdown files (skip all dot-directories below vault root)
-    let ignored_dirs = ["node_modules", "__pycache__", "_templates"];
+fn scan_vault_files(vault: &Path) -> VaultScan {
     let walker = walkdir::WalkDir::new(vault).into_iter().filter_entry(|e| {
         if e.depth() == 0 {
             return true;
         }
         let name = e.file_name().to_string_lossy();
-        !name.starts_with('.') && !ignored_dirs.iter().any(|ig| *ig == name)
+        !name.starts_with('.') && !IGNORED_VAULT_DIRS.iter().any(|ig| *ig == name)
     });
 
     let mut paths: Vec<PathBuf> = Vec::new();
-    // Unreadable directories and symlinked notes must never read as "deleted":
-    // their indexed rows are retained until the filesystem answers authoritatively.
     let mut protected: Vec<String> = Vec::new();
     let mut walk_errors: Vec<String> = Vec::new();
+    let mut walk_error_rels: HashSet<String> = HashSet::new();
     for entry in walker {
         match entry {
             Ok(e) if e.file_type().is_file() && e.path().extension().is_some_and(|x| x == "md") => {
@@ -397,21 +422,15 @@ fn sync_vault_index_with(vault: &Path, con: &mut Connection, apply: bool) -> Res
                 if let Some(rel) = err.path().and_then(|p| p.strip_prefix(vault).ok()) {
                     let rel = rel.to_string_lossy().to_string();
                     walk_errors.push(format!("'{}': unreadable: {}", rel, err));
+                    if !rel.is_empty() {
+                        walk_error_rels.insert(rel.clone());
+                    }
                     protected.push(rel);
                 }
             }
         }
     }
-    let is_protected = |rel: &str| {
-        protected.iter().any(|p| {
-            rel == p
-                || rel
-                    .strip_prefix(p.as_str())
-                    .is_some_and(|r| r.starts_with('/'))
-        })
-    };
 
-    // 3. Parallel Blake3 Merkle Scan via Rayon
     enum ScanOutcome {
         Ok(ScannedFile),
         Err(String, String),
@@ -421,7 +440,7 @@ fn sync_vault_index_with(vault: &Path, con: &mut Connection, apply: bool) -> Res
         .par_iter()
         .filter_map(|abs| {
             let rel = abs.strip_prefix(vault).ok()?.to_string_lossy().to_string();
-            match fs::read_to_string(abs) {
+            match read_note_utf8(abs) {
                 Ok(content) => {
                     let hash = blake3::hash(content.as_bytes()).to_hex().to_string();
                     let size = content.len();
@@ -429,17 +448,16 @@ fn sync_vault_index_with(vault: &Path, con: &mut Connection, apply: bool) -> Res
                         rel_path: rel,
                         hash,
                         size,
-                        content,
+                        content: Some(content),
                     }))
                 }
-                Err(e) => Some(ScanOutcome::Err(rel, e.to_string())),
+                Err(e) => Some(ScanOutcome::Err(rel, format!("{e:#}"))),
             }
         })
         .collect();
 
     let mut current_map: HashMap<String, ScannedFile> = HashMap::new();
     let mut read_errors: HashMap<String, String> = HashMap::new();
-
     for res in scan_results {
         match res {
             ScanOutcome::Ok(f) => {
@@ -451,59 +469,453 @@ fn sync_vault_index_with(vault: &Path, con: &mut Connection, apply: bool) -> Res
         }
     }
 
-    let mut parse_errors: Vec<String> = Vec::new();
-    for (rel, err) in &read_errors {
-        parse_errors.push(format!("'{}': read error: {}", rel, err));
+    VaultScan {
+        current_map,
+        read_errors,
+        protected,
+        walk_errors,
+        walk_error_rels,
     }
-    parse_errors.extend(walk_errors);
-    parse_errors.sort();
+}
 
-    // 4. Calculate Diffs
-    let mut to_delete = Vec::new();
-    for rel in indexed_hashes.keys() {
-        if !current_map.contains_key(rel) && !read_errors.contains_key(rel) && !is_protected(rel) {
-            to_delete.push(rel.clone());
+fn is_protected_path(rel: &str, protected: &[String]) -> bool {
+    protected.iter().any(|p| {
+        p.is_empty()
+            || rel == p
+            || rel
+                .strip_prefix(p.as_str())
+                .is_some_and(|r| r.starts_with('/'))
+    })
+}
+
+fn parse_pipe_row(trimmed: &str) -> Vec<String> {
+    let mut cols = Vec::new();
+    let mut col = String::new();
+    let mut chars = trimmed.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.peek() {
+                Some(&'|') => {
+                    col.push('|');
+                    chars.next();
+                }
+                Some(&'\\') => {
+                    col.push('\\');
+                    chars.next();
+                }
+                _ => col.push(c),
+            }
+        } else if c == '|' {
+            cols.push(col.trim().to_string());
+            col.clear();
+        } else {
+            col.push(c);
         }
     }
+    cols.push(col.trim().to_string());
+    if trimmed.starts_with('|') && cols.first().is_some_and(|c| c.is_empty()) {
+        cols.remove(0);
+    }
+    if trimmed.ends_with('|') && cols.last().is_some_and(|c| c.is_empty()) {
+        cols.pop();
+    }
+    cols
+}
 
-    let mut to_update = Vec::new();
-    let mut unchanged_count = 0;
+fn is_gfm_separator_row(trimmed: &str) -> bool {
+    if !trimmed.starts_with('|') {
+        return false;
+    }
+    let cols = parse_pipe_row(trimmed);
+    !cols.is_empty()
+        && cols.iter().all(|cell| {
+            let c = cell.trim();
+            !c.is_empty()
+                && c.contains('-')
+                && c.chars()
+                    .all(|ch| ch == '-' || ch == ':' || ch.is_whitespace())
+        })
+}
 
-    for (rel, file) in &current_map {
-        match indexed_hashes.get(rel) {
-            Some(existing_hash) if existing_hash == &file.hash => {
-                unchanged_count += 1;
-                // Already-indexed notes that fail to parse stay reported on every sync.
-                if let Err(e) = parse_frontmatter(&file.content) {
-                    parse_errors.push(format!("'{}': {}", rel, e));
+fn insert_catalog_services(
+    tx: &Connection,
+    rel: &str,
+    body: &str,
+    default_host: &str,
+) -> Result<()> {
+    let unfenced = strip_fenced_code(body);
+    let lines: Vec<&str> = unfenced.lines().map(str::trim).collect();
+    for (idx, trimmed) in lines.iter().enumerate() {
+        if !trimmed.starts_with('|')
+            || is_gfm_separator_row(trimmed)
+            || lines
+                .get(idx + 1)
+                .is_some_and(|next| is_gfm_separator_row(next))
+            || trimmed.contains("Service / Stack")
+        {
+            continue;
+        }
+        let cols = parse_pipe_row(trimmed);
+        if cols.len() < 5 {
+            continue;
+        }
+        let svc_name = cols[0].replace(['*', '`'], "").trim().to_string();
+        if svc_name.is_empty() {
+            continue;
+        }
+        let container = cols[1].replace('`', "").trim().to_string();
+        let ports = cols[2].trim().to_string();
+        let replicas = cols[3].trim().to_string();
+        let (host, role) = if cols.len() >= 6 {
+            let parsed_host = cols[4].replace(['*', '`'], "").trim().to_string();
+            let host = if parsed_host.is_empty() {
+                default_host.to_string()
+            } else {
+                parsed_host
+            };
+            (host, cols[5].trim().to_string())
+        } else {
+            (default_host.to_string(), cols[4].trim().to_string())
+        };
+        tx.execute(
+            "INSERT INTO services (name, container_prefix, ports, host, network, replicas, role, rel_path) VALUES (?1, ?2, ?3, ?4, 'default', ?5, ?6, ?7)",
+            params![svc_name, container, ports, host, replicas, role, rel],
+        )?;
+    }
+    Ok(())
+}
+
+fn format_ports_value(value: Option<&Value>) -> String {
+    match value {
+        Some(Value::Array(items)) => scalar_join(items),
+        Some(Value::String(s)) => s.trim().to_string(),
+        Some(Value::Null) | None => String::new(),
+        Some(other) => scalar_text(other),
+    }
+}
+
+struct NoteServiceCtx<'a> {
+    rel: &'a str,
+    stem: &'a str,
+    note_type: &'a str,
+    fm: &'a Value,
+    host: Option<&'a str>,
+    network: Option<&'a str>,
+    summary: &'a str,
+    default_host: &'a str,
+}
+
+fn insert_frontmatter_services(tx: &Connection, ctx: &NoteServiceCtx<'_>) -> Result<()> {
+    let ports_val = format_ports_value(ctx.fm.get("ports").or_else(|| ctx.fm.get("port")));
+    if !ports_val.is_empty() || ctx.note_type == "service" {
+        let container = ctx
+            .fm
+            .get("container")
+            .or_else(|| ctx.fm.get("container_prefix"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("{}_*", ctx.stem));
+        let svc_host = ctx.host.unwrap_or(ctx.default_host);
+        let svc_net = ctx.network.unwrap_or("default");
+        let replicas = ctx
+            .fm
+            .get("replicas")
+            .map(|v| match v {
+                Value::String(st) => st.clone(),
+                other => scalar_text(other),
+            })
+            .filter(|st| !st.is_empty())
+            .unwrap_or_else(|| "1".to_string());
+        tx.execute(
+            "INSERT INTO services (name, container_prefix, ports, host, network, replicas, role, rel_path) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![ctx.stem, container, ports_val, svc_host, svc_net, replicas, ctx.summary, ctx.rel],
+        )?;
+    }
+
+    match ctx.fm.get("services") {
+        Some(Value::Array(svcs)) => {
+            for s in svcs {
+                let name = s.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                insert_service_entry(tx, ctx, name, s)?;
+            }
+        }
+        Some(Value::Object(svcs)) => {
+            for (name, s) in svcs {
+                insert_service_entry(tx, ctx, name, s)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn insert_service_entry(
+    tx: &Connection,
+    ctx: &NoteServiceCtx<'_>,
+    name: &str,
+    s: &Value,
+) -> Result<()> {
+    if name.is_empty() || !s.is_object() {
+        return Ok(());
+    }
+    let container = s
+        .get("container")
+        .or_else(|| s.get("container_prefix"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let ports = format_ports_value(s.get("ports").or_else(|| s.get("port")));
+    let s_host = s
+        .get("host")
+        .and_then(|v| v.as_str())
+        .unwrap_or(ctx.host.unwrap_or(ctx.default_host));
+    let s_net = s
+        .get("network")
+        .and_then(|v| v.as_str())
+        .unwrap_or(ctx.network.unwrap_or("default"));
+    let replicas = s
+        .get("replicas")
+        .map(|v| match v {
+            Value::String(st) => st.clone(),
+            other => scalar_text(other),
+        })
+        .filter(|st| !st.is_empty())
+        .unwrap_or_else(|| "1".to_string());
+    let role = s.get("role").and_then(|v| v.as_str()).unwrap_or("");
+
+    tx.execute(
+        "INSERT INTO services (name, container_prefix, ports, host, network, replicas, role, rel_path) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![name, container, ports, s_host, s_net, replicas, role, ctx.rel],
+    )?;
+    Ok(())
+}
+
+fn index_single_note(
+    tx: &Connection,
+    file: &ScannedFile,
+    prior_fts_rowid: Option<i64>,
+    had_prior_meta: bool,
+    default_host: &str,
+    parse_errors: &mut Vec<String>,
+    parse_error_rels: &mut HashSet<String>,
+) -> Result<i64> {
+    let rel = &file.rel_path;
+    let content = file
+        .content
+        .as_deref()
+        .with_context(|| format!("Missing content for note '{}' during indexing", rel))?;
+    let stem = Path::new(rel)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(rel);
+    let domain = rel.split_once('/').map_or("", |(d, _)| d);
+
+    let (fm, body) = match parse_frontmatter(content) {
+        Ok(parts) => parts,
+        Err(e) => {
+            parse_errors.push(format!("'{}': {}", rel, e));
+            parse_error_rels.insert(rel.clone());
+            (
+                serde_json::json!({}),
+                body_after_frontmatter(content)
+                    .trim_start_matches(['\r', '\n'])
+                    .to_string(),
+            )
+        }
+    };
+
+    let title = fm.get("title").and_then(|v| v.as_str()).unwrap_or(stem);
+    let summary = fm.get("summary").and_then(|v| v.as_str()).unwrap_or("");
+    let status = fm.get("status").and_then(|v| v.as_str());
+    let repo = fm.get("repo").and_then(|v| v.as_str());
+    let host = fm.get("host").and_then(|v| v.as_str());
+    let network = fm.get("network").and_then(|v| v.as_str());
+    let tags_str = match fm.get("tags") {
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .map(scalar_text)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" "),
+        Some(Value::String(s)) => s.clone(),
+        _ => String::new(),
+    };
+    let note_type = fm.get("type").and_then(|v| v.as_str()).unwrap_or("note");
+    let updated = fm.get("updated").and_then(|v| v.as_str());
+    let updated_by = fm.get("updated_by").and_then(|v| v.as_str());
+    let metadata_json = serde_json::to_string(&fm).unwrap_or_else(|_| "{}".to_string());
+
+    delete_note_projections(tx, rel, prior_fts_rowid, had_prior_meta)?;
+
+    tx.execute(
+        "INSERT INTO notes_fts (rel_path, stem, domain, title, tags, summary, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![rel, stem, domain, title, tags_str, summary, body],
+    )?;
+    let fts_rowid = tx.last_insert_rowid();
+    tx.execute(
+        "INSERT OR REPLACE INTO entities (rel_path, stem, domain, title, type, summary, status, repo, host, network, tags, updated, updated_by, metadata_json) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        params![
+            rel, stem, domain, title, note_type, summary, status, repo, host, network, tags_str,
+            updated, updated_by, metadata_json
+        ],
+    )?;
+
+    let mut seen_relations: HashSet<(String, String)> = HashSet::new();
+    if let Some(Value::Object(declared)) = fm.get("relations") {
+        for (relation_type, targets) in declared {
+            match targets {
+                Value::Array(items) => {
+                    for item in items {
+                        if let Some(raw_target) = relation_target_text(item) {
+                            let target = extract_target_stem(&raw_target);
+                            insert_relation(tx, &mut seen_relations, rel, &target, relation_type)?;
+                        }
+                    }
+                }
+                other => {
+                    if let Some(raw_target) = relation_target_text(other) {
+                        let target = extract_target_stem(&raw_target);
+                        insert_relation(tx, &mut seen_relations, rel, &target, relation_type)?;
+                    }
                 }
             }
-            _ => {
-                to_update.push(file.clone());
+        }
+    }
+
+    for clean_stem in parse_wikilinks(&body) {
+        insert_relation(tx, &mut seen_relations, rel, &clean_stem, "references")?;
+    }
+
+    if let Some(Value::Array(rules)) = fm.get("invariants") {
+        for rule in rules {
+            let rule = scalar_text(rule);
+            if !rule.is_empty() {
+                tx.execute(
+                    "INSERT INTO invariants (source_rel, invariant_text) VALUES (?1, ?2)",
+                    params![rel, rule],
+                )?;
+            }
+        }
+    }
+    let unfenced_body = strip_fenced_code(&body);
+    let invariants_section = extract_section_from_body(&unfenced_body, "Invariants")
+        .or_else(|| extract_section_from_body(&unfenced_body, "Non-Negotiable Invariants"));
+    if let Some(section) = invariants_section {
+        for line in section.lines() {
+            if let Some(rule) = line.trim().strip_prefix("- ") {
+                let rule = rule.trim();
+                if !rule.is_empty() {
+                    tx.execute(
+                        "INSERT INTO invariants (source_rel, invariant_text) VALUES (?1, ?2)",
+                        params![rel, rule],
+                    )?;
+                }
             }
         }
     }
 
-    for rel in read_errors.keys() {
-        if indexed_hashes.contains_key(rel) {
-            unchanged_count += 1;
+    for cmd in extract_fenced_blocks(&body, "bash:verify") {
+        let trimmed = cmd.trim();
+        if !trimmed.is_empty() {
+            tx.execute(
+                "INSERT INTO verifications (source_rel, command) VALUES (?1, ?2)",
+                params![rel, trimmed],
+            )?;
         }
     }
+
+    if rel.ends_with("Services-Catalog.md") {
+        insert_catalog_services(tx, rel, &body, default_host)?;
+    }
+    let svc_ctx = NoteServiceCtx {
+        rel,
+        stem,
+        note_type,
+        fm: &fm,
+        host,
+        network,
+        summary,
+        default_host,
+    };
+    insert_frontmatter_services(tx, &svc_ctx)?;
+
+    Ok(fts_rowid)
+}
+
+fn sync_vault_index_with(vault: &Path, con: &mut Connection, apply: bool) -> Result<SyncReport> {
+    let t0 = std::time::Instant::now();
+    let indexed_meta = load_indexed_meta(con)?;
+    let mut scan = scan_vault_files(vault);
+
+    let mut parse_error_rels: HashSet<String> = scan.read_errors.keys().cloned().collect();
+    parse_error_rels.extend(scan.walk_error_rels);
+    let mut parse_errors: Vec<String> = scan
+        .read_errors
+        .iter()
+        .map(|(rel, err)| format!("'{}': read error: {}", rel, err))
+        .collect();
+    parse_errors.extend(scan.walk_errors);
+
+    let mut to_delete: Vec<String> = indexed_meta
+        .keys()
+        .filter(|rel| {
+            !scan.current_map.contains_key(*rel)
+                && !scan.read_errors.contains_key(*rel)
+                && !is_protected_path(rel, &scan.protected)
+        })
+        .cloned()
+        .collect();
+
+    let vectors_enabled = crate::vectors::feature_enabled();
+    let existing_vector_rels = if apply && vectors_enabled {
+        indexed_vector_paths(con)?
+    } else {
+        HashSet::new()
+    };
+
+    let mut to_update = Vec::new();
+    let mut unchanged_count = 0usize;
+    for (rel, file) in &mut scan.current_map {
+        match indexed_meta.get(rel).map(|(h, _)| h) {
+            Some(existing_hash) if existing_hash == &file.hash => {
+                unchanged_count += 1;
+                if let Some(ref text) = file.content {
+                    if let Err(e) = parse_frontmatter(text) {
+                        parse_errors.push(format!("'{}': {}", rel, e));
+                        parse_error_rels.insert(rel.clone());
+                    }
+                }
+                if apply && (!vectors_enabled || existing_vector_rels.contains(rel)) {
+                    file.content = None;
+                }
+            }
+            _ => to_update.push(file.clone()),
+        }
+    }
+    unchanged_count += scan
+        .read_errors
+        .keys()
+        .filter(|rel| indexed_meta.contains_key(*rel))
+        .count();
 
     let deleted_count = to_delete.len();
     let updated_count = to_update.len();
     let added_count = to_update
         .iter()
-        .filter(|f| !indexed_hashes.contains_key(&f.rel_path))
+        .filter(|f| !indexed_meta.contains_key(&f.rel_path))
         .count();
     let total_count = unchanged_count + updated_count;
 
     if !apply {
         for file in &to_update {
-            if let Err(e) = parse_frontmatter(&file.content) {
-                parse_errors.push(format!("'{}': {}", file.rel_path, e));
+            if let Some(ref text) = file.content {
+                if let Err(e) = parse_frontmatter(text) {
+                    parse_errors.push(format!("'{}': {}", file.rel_path, e));
+                    parse_error_rels.insert(file.rel_path.clone());
+                }
             }
         }
+        parse_errors.sort();
         return Ok(SyncReport {
             added: added_count,
             updated: updated_count,
@@ -511,27 +923,25 @@ fn sync_vault_index_with(vault: &Path, con: &mut Connection, apply: bool) -> Res
             unchanged: unchanged_count,
             total: total_count,
             parse_errors,
+            parse_error_rels,
             vectors: None,
             duration_ms: t0.elapsed().as_secs_f64() * 1000.0,
         });
     }
 
-    let mut missing_vectors = false;
-    if crate::vectors::feature_enabled() {
-        let with_vecs = indexed_vector_paths(con)?;
-        if current_map.keys().any(|rel| !with_vecs.contains(rel)) {
-            missing_vectors = true;
-        }
-    }
-    let has_orphan_vectors: bool = con
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM note_vectors WHERE rel_path NOT IN (SELECT rel_path FROM file_meta))",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(false);
+    let missing_vectors = vectors_enabled
+        && scan
+            .current_map
+            .keys()
+            .any(|rel| !existing_vector_rels.contains(rel));
+    let has_orphan_vectors: bool = con.query_row(
+        "SELECT EXISTS(SELECT 1 FROM note_vectors WHERE rel_path NOT IN (SELECT rel_path FROM file_meta))",
+        [],
+        |r| r.get(0),
+    )?;
 
     if to_delete.is_empty() && to_update.is_empty() && !missing_vectors && !has_orphan_vectors {
+        parse_errors.sort();
         return Ok(SyncReport {
             added: 0,
             updated: 0,
@@ -539,332 +949,82 @@ fn sync_vault_index_with(vault: &Path, con: &mut Connection, apply: bool) -> Res
             unchanged: unchanged_count,
             total: total_count,
             parse_errors,
+            parse_error_rels,
             vectors: None,
             duration_ms: t0.elapsed().as_secs_f64() * 1000.0,
         });
     }
 
     let mut vector_sources: Vec<(String, String, String)> = Vec::new();
+    let mut queued_vectors: HashSet<String> = HashSet::new();
     let mut committed_deleted = 0usize;
     let mut committed_updated = 0usize;
     let mut committed_added = 0usize;
+    let mut cas_skipped_updates = 0usize;
 
-    // 5. Apply SQLite lexical transaction only when lexical rows or orphan vectors need mutation
     if !to_delete.is_empty() || !to_update.is_empty() || has_orphan_vectors {
+        let default_host = crate::storage::machine_id();
         let tx = con.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
-        let current_hashes = load_indexed_hashes(&tx)?;
-        to_delete.retain(|rel| current_hashes.get(rel) == indexed_hashes.get(rel));
-        to_update.retain(|f| current_hashes.get(&f.rel_path) == indexed_hashes.get(&f.rel_path));
+        let current_meta = load_indexed_meta(&tx)?;
+        to_delete.retain(|rel| {
+            current_meta.get(rel).map(|(h, _)| h) == indexed_meta.get(rel).map(|(h, _)| h)
+        });
+
+        let mut retained_updates = Vec::with_capacity(to_update.len());
+        for file in to_update {
+            if current_meta.get(&file.rel_path).map(|(h, _)| h)
+                == indexed_meta.get(&file.rel_path).map(|(h, _)| h)
+            {
+                retained_updates.push(file);
+            } else {
+                cas_skipped_updates += 1;
+                if let Some(ref text) = file.content {
+                    if let Err(e) = parse_frontmatter(text) {
+                        parse_errors.push(format!("'{}': {}", file.rel_path, e));
+                        parse_error_rels.insert(file.rel_path.clone());
+                    }
+                }
+            }
+        }
 
         committed_deleted = to_delete.len();
-        committed_updated = to_update.len();
-        committed_added = to_update
+        committed_updated = retained_updates.len();
+        committed_added = retained_updates
             .iter()
-            .filter(|f| !current_hashes.contains_key(&f.rel_path))
+            .filter(|f| !current_meta.contains_key(&f.rel_path))
             .count();
 
         for del_rel in to_delete {
+            let prior_rowid = current_meta.get(&del_rel).and_then(|(_, r)| *r);
             tx.execute(
                 "DELETE FROM file_meta WHERE rel_path = ?1",
                 params![del_rel],
             )?;
-            delete_note_projections(&tx, &del_rel, true)?;
+            delete_note_projections(&tx, &del_rel, prior_rowid, true)?;
         }
-
-        static VERIFY_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-        let verify_re = VERIFY_RE.get_or_init(|| {
-            Regex::new(r"(?s)```bash:verify\s*\n(.*?)\n```").expect("valid verify regex")
-        });
 
         let now_iso = chrono::Utc::now().to_rfc3339();
-
-        for file in &to_update {
-            let rel = &file.rel_path;
-            let content = &file.content;
-            let stem = Path::new(rel)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or(rel);
-            let domain = rel.split_once('/').map_or("", |(d, _)| d).to_string();
-            if crate::vectors::feature_enabled() {
-                vector_sources.push((rel.clone(), file.hash.clone(), content.clone()));
-            }
-
-            let parsed = parse_frontmatter(content);
-            let (fm, body) = match parsed {
-                Ok(parts) => parts,
-                Err(e) => {
-                    parse_errors.push(format!("'{}': {}", rel, e));
-                    (
-                        serde_json::json!({}),
-                        body_after_frontmatter(content)
-                            .trim_start_matches('\n')
-                            .to_string(),
-                    )
-                }
-            };
-
-            let title = fm
-                .get("title")
-                .and_then(|v| v.as_str())
-                .unwrap_or(stem)
-                .to_string();
-            let summary = fm
-                .get("summary")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let status = fm
-                .get("status")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-            let repo = fm
-                .get("repo")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-            let host = fm
-                .get("host")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-            let network = fm
-                .get("network")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-
-            let tags_str = match fm.get("tags") {
-                Some(Value::Array(arr)) => arr
-                    .iter()
-                    .filter_map(|v| v.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" "),
-                Some(Value::String(s)) => s.clone(),
-                _ => String::new(),
-            };
-            let note_type = fm
-                .get("type")
-                .and_then(|v| v.as_str())
-                .unwrap_or("note")
-                .to_string();
-            let updated = fm
-                .get("updated")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-            let updated_by = fm
-                .get("updated_by")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-            let metadata_json = serde_json::to_string(&fm).unwrap_or_else(|_| "{}".to_string());
-
-            // Clean prior records. `rel_path` is UNINDEXED in the FTS table, so each
-            // DELETE scans it: skip it for notes that were never indexed. Old vectors
-            // describe old text, so drop them even when embedding is skipped on this run.
-            delete_note_projections(&tx, rel, indexed_hashes.contains_key(rel))?;
-
-            // Insert notes_fts
-            tx.execute(
-            "INSERT INTO notes_fts (rel_path, stem, domain, title, tags, summary, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![rel, stem, domain, title, tags_str, summary, body],
-        )?;
-
-            // Insert entities
-            tx.execute(
-            "INSERT OR REPLACE INTO entities (rel_path, stem, domain, title, type, summary, status, repo, host, network, tags, updated, updated_by, metadata_json) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-            params![
-                rel, stem, domain, title, note_type, summary, status, repo, host, network, tags_str,
-                updated, updated_by, metadata_json
-            ],
-        )?;
-
-            let mut seen_relations: HashSet<(String, String)> = HashSet::new();
-
-            // Frontmatter-declared relations keep the YAML key verbatim as the type,
-            // so declared dependencies are visible to blast/map/contract.
-            if let Some(Value::Object(declared)) = fm.get("relations") {
-                for (relation_type, targets) in declared {
-                    match targets {
-                        Value::Array(items) => {
-                            for item in items {
-                                let target = extract_target_stem(&scalar_text(item));
-                                insert_relation(
-                                    &tx,
-                                    &mut seen_relations,
-                                    rel,
-                                    &target,
-                                    relation_type,
-                                )?;
-                            }
-                        }
-                        other => {
-                            let target = extract_target_stem(&scalar_text(other));
-                            insert_relation(&tx, &mut seen_relations, rel, &target, relation_type)?;
-                        }
-                    }
+        for file in &retained_updates {
+            if vectors_enabled {
+                if let Some(ref text) = file.content {
+                    queued_vectors.insert(file.rel_path.clone());
+                    vector_sources.push((file.rel_path.clone(), file.hash.clone(), text.clone()));
                 }
             }
-
-            // Body wikilinks resolve through note stems; escaped links (`\[[x]]`) are
-            // documentation, not references.
-            for clean_stem in parse_wikilinks(&body) {
-                insert_relation(&tx, &mut seen_relations, rel, &clean_stem, "references")?;
-            }
-            // Invariants: declared in frontmatter, or bulleted under an `Invariants`
-            // heading.
-            if let Some(Value::Array(rules)) = fm.get("invariants") {
-                for rule in rules {
-                    let rule = scalar_text(rule);
-                    if !rule.is_empty() {
-                        tx.execute(
-                            "INSERT INTO invariants (source_rel, invariant_text) VALUES (?1, ?2)",
-                            params![rel, rule],
-                        )?;
-                    }
-                }
-            }
-            let invariants_section = crate::storage::extract_section(&body, "Invariants")
-                .or_else(|| crate::storage::extract_section(&body, "Non-Negotiable Invariants"));
-            if let Some(section) = invariants_section {
-                for line in section.lines() {
-                    if let Some(rule) = line.trim().strip_prefix("- ") {
-                        let rule = rule.trim();
-                        if !rule.is_empty() {
-                            tx.execute(
-                            "INSERT INTO invariants (source_rel, invariant_text) VALUES (?1, ?2)",
-                            params![rel, rule],
-                        )?;
-                        }
-                    }
-                }
-            }
-
-            // Extract bash:verify blocks
-            for cap in verify_re.captures_iter(&body) {
-                let cmd = cap[1].trim();
-                if !cmd.is_empty() {
-                    tx.execute(
-                        "INSERT INTO verifications (source_rel, command) VALUES (?1, ?2)",
-                        params![rel, cmd],
-                    )?;
-                }
-            }
-
-            // Services catalog table: host comes from this machine, not a literal.
-            let default_host = crate::storage::machine_id();
-            if rel.ends_with("Services-Catalog.md") {
-                for line in body.lines() {
-                    let trimmed = line.trim();
-                    if !trimmed.starts_with('|')
-                        || trimmed.contains(":---")
-                        || trimmed.contains("Service / Stack")
-                    {
-                        continue;
-                    }
-                    let mut raw_cols: Vec<String> = Vec::new();
-                    let mut col = String::new();
-                    let mut chars = trimmed.chars().peekable();
-                    while let Some(c) = chars.next() {
-                        if c == '\\' && chars.peek() == Some(&'|') {
-                            col.push('|');
-                            chars.next();
-                        } else if c == '|' {
-                            raw_cols.push(col.trim().to_string());
-                            col.clear();
-                        } else {
-                            col.push(c);
-                        }
-                    }
-                    raw_cols.push(col.trim().to_string());
-
-                    if raw_cols.len() >= 6 {
-                        let svc_name = raw_cols[1].replace(['*', '`'], "").trim().to_string();
-                        let container = raw_cols[2].replace('`', "").trim().to_string();
-                        let ports = raw_cols[3].trim().to_string();
-                        let replicas = raw_cols[4].trim().to_string();
-                        let role = raw_cols[5].trim().to_string();
-
-                        if !svc_name.is_empty() {
-                            tx.execute(
-                            "INSERT INTO services (name, container_prefix, ports, host, network, replicas, role, rel_path) VALUES (?1, ?2, ?3, ?4, 'default', ?5, ?6, ?7)",
-                            params![svc_name, container, ports, default_host, replicas, role, rel],
-                        )?;
-                        }
-                    }
-                }
-            }
-
-            // Notes that declare `ports:` or are typed as a service are services too.
-            if fm.get("ports").is_some() || note_type == "service" {
-                let ports_val = match fm.get("ports") {
-                    Some(Value::Array(items)) => scalar_join(items),
-                    Some(Value::String(s)) => s.clone(),
-                    Some(other) => scalar_text(other),
-                    None => String::new(),
-                };
-                let container = fm
-                    .get("container")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| format!("{}_*", stem));
-                let svc_host = host.clone().unwrap_or_else(|| default_host.clone());
-                let svc_net = network.clone().unwrap_or_else(|| "default".to_string());
-
-                tx.execute(
-                "INSERT INTO services (name, container_prefix, ports, host, network, replicas, role, rel_path) VALUES (?1, ?2, ?3, ?4, ?5, '1', ?6, ?7)",
-                params![stem, container, ports_val, svc_host, svc_net, summary, rel],
+            let prior_rowid = current_meta.get(&file.rel_path).and_then(|(_, r)| *r);
+            let fts_rowid = index_single_note(
+                &tx,
+                file,
+                prior_rowid,
+                current_meta.contains_key(&file.rel_path),
+                &default_host,
+                &mut parse_errors,
+                &mut parse_error_rels,
             )?;
-            }
-
-            // Explicit `services:` frontmatter block.
-            if let Some(svcs) = fm.get("services").and_then(|v| v.as_array()) {
-                for s in svcs {
-                    let name = s.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                    let container = s
-                        .get("container")
-                        .or_else(|| s.get("container_prefix"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    let ports = s
-                        .get("ports")
-                        .or_else(|| s.get("port"))
-                        .map(|v| match v {
-                            Value::Array(items) => scalar_join(items),
-                            Value::String(s) => s.clone(),
-                            other => scalar_text(other),
-                        })
-                        .unwrap_or_default();
-                    let s_host = s
-                        .get("host")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(host.as_deref().unwrap_or(&default_host));
-                    let s_net = s
-                        .get("network")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(network.as_deref().unwrap_or("default"));
-                    let replicas = s
-                        .get("replicas")
-                        .map(|v| match v {
-                            Value::String(s) => s.clone(),
-                            other => scalar_text(other),
-                        })
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| "1".to_string());
-                    let role = s.get("role").and_then(|v| v.as_str()).unwrap_or("");
-
-                    if !name.is_empty() {
-                        tx.execute(
-                        "INSERT INTO services (name, container_prefix, ports, host, network, replicas, role, rel_path) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                        params![name, container, ports, s_host, s_net, replicas, role, rel],
-                    )?;
-                    }
-                }
-            }
-        }
-
-        for file in &to_update {
             tx.execute(
-                "INSERT OR REPLACE INTO file_meta (rel_path, blake3_hash, size, indexed_at) VALUES (?1, ?2, ?3, ?4)",
-                params![&file.rel_path, file.hash, file.size as i64, &now_iso],
+                "INSERT OR REPLACE INTO file_meta (rel_path, blake3_hash, size, indexed_at, fts_rowid) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![&file.rel_path, file.hash, file.size as i64, &now_iso, fts_rowid],
             )?;
         }
 
@@ -872,19 +1032,24 @@ fn sync_vault_index_with(vault: &Path, con: &mut Connection, apply: bool) -> Res
             "DELETE FROM note_vectors WHERE rel_path NOT IN (SELECT rel_path FROM file_meta)",
             [],
         )?;
-
         tx.commit()?;
     }
 
-    // Embeddings run outside the lexical transaction on CPU and commit under a
-    // blake3_hash CAS check so deleted/superseded notes never leave ghost vectors.
-    if crate::vectors::feature_enabled() {
-        let existing_vector_rels = indexed_vector_paths(con)?;
-        for (rel, file) in &current_map {
-            if !existing_vector_rels.contains(rel)
-                && !vector_sources.iter().any(|(r, _, _)| r == rel)
-            {
-                vector_sources.push((rel.clone(), file.hash.clone(), file.content.clone()));
+    if vectors_enabled {
+        let post_tx_vectors = indexed_vector_paths(con)?;
+        for (rel, file) in &scan.current_map {
+            if !post_tx_vectors.contains(rel) && queued_vectors.insert(rel.clone()) {
+                let text = match &file.content {
+                    Some(c) => Some(c.clone()),
+                    None => crate::storage::contained_path(vault, rel)
+                        .and_then(|abs| read_note_utf8(&abs).ok())
+                        .filter(|content| {
+                            blake3::hash(content.as_bytes()).to_hex().as_str() == file.hash
+                        }),
+                };
+                if let Some(content) = text {
+                    vector_sources.push((rel.clone(), file.hash.clone(), content));
+                }
             }
         }
     }
@@ -893,14 +1058,17 @@ fn sync_vault_index_with(vault: &Path, con: &mut Connection, apply: bool) -> Res
     let vectors = crate::vectors::sync_note_vectors(con, &vector_sources).unwrap_or_else(|e| {
         format!("failed: {e:#} (text index is current; vectors will be retried)")
     });
+    let final_unchanged = unchanged_count + cas_skipped_updates;
+    parse_errors.sort();
 
     Ok(SyncReport {
         added: committed_added,
         updated: committed_updated,
         deleted: committed_deleted,
-        unchanged: unchanged_count,
-        total: total_count,
+        unchanged: final_unchanged,
+        total: final_unchanged + committed_updated,
         parse_errors,
+        parse_error_rels,
         vectors: Some(vectors),
         duration_ms: t0.elapsed().as_secs_f64() * 1000.0,
     })

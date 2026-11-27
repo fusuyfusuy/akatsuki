@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use regex::Regex;
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::limits::Limit;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
@@ -10,10 +11,11 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use crate::constants::{
-    MAX_SEARCH_LIMIT, SQL_DEADLINE_SECS, SQL_MAX_COLUMNS, SQL_MAX_TOTAL_BYTES, SQL_MAX_VALUE_BYTES,
+    DOMAIN_SERVICES_CATALOG, MAX_SEARCH_LIMIT, SQL_DEADLINE_SECS, SQL_MAX_COLUMNS,
+    SQL_MAX_TOTAL_BYTES, SQL_MAX_VALUE_BYTES,
 };
 use crate::index::open_synced_db;
-use crate::storage::{parse_frontmatter, read_note_utf8, resolve_note_file};
+use crate::storage::{parse_frontmatter, read_note_utf8, resolve_note_file_optional_unique};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchHit {
@@ -37,6 +39,13 @@ pub struct GraphAttachment {
     pub services: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchOutcome {
+    pub hits: Vec<SearchHit>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
+}
+
 pub fn search_vault(
     vault: &Path,
     query: &str,
@@ -45,19 +54,36 @@ pub fn search_vault(
     with_graph: bool,
     mode: &str,
 ) -> Result<Vec<SearchHit>> {
+    Ok(search_vault_with_notice(vault, query, domain, limit, with_graph, mode)?.hits)
+}
+
+pub fn search_vault_with_notice(
+    vault: &Path,
+    query: &str,
+    domain: Option<&str>,
+    limit: usize,
+    with_graph: bool,
+    mode: &str,
+) -> Result<SearchOutcome> {
     let clean_query = query.trim();
     if clean_query.is_empty() {
-        return Ok(Vec::new());
+        return Ok(SearchOutcome {
+            hits: Vec::new(),
+            notice: None,
+        });
     }
 
     let limit = limit.clamp(1, MAX_SEARCH_LIMIT);
     let con = open_synced_db(vault)?;
 
-    let hits = match mode {
-        "bm25" => run_bm25_search(&con, clean_query, domain, limit)?,
+    let (hits, notice) = match mode {
+        "bm25" => (run_bm25_search(&con, clean_query, domain, limit)?, None),
         // Explicit vector mode never silently becomes a keyword search: without
         // the feature or the weights it is an error the caller can act on.
-        "vector" => crate::vectors::search_vectors(vault, clean_query, domain, limit)?,
+        "vector" => (
+            crate::vectors::search_vectors(vault, clean_query, domain, limit)?,
+            None,
+        ),
         "hybrid" => {
             let bm25_limit = (limit * 2).max(20);
             let bm25_hits = run_bm25_search(&con, clean_query, domain, bm25_limit)?;
@@ -65,26 +91,41 @@ pub fn search_vault(
             #[cfg(feature = "vectors")]
             {
                 if !crate::vectors::are_models_available() {
-                    bm25_hits.into_iter().take(limit).collect()
+                    (
+                        bm25_hits.into_iter().take(limit).collect(),
+                        crate::vectors::degradation_note(),
+                    )
                 } else {
-                    let vec_hits =
-                        crate::vectors::search_vectors(vault, clean_query, domain, bm25_limit)
-                            .unwrap_or_else(|e| {
-                                eprintln!(
-                                    "⚠ semantic ranking failed, using keyword ranking only: {e:#}"
-                                );
-                                Vec::new()
-                            });
-                    if vec_hits.is_empty() {
+                    let mut fallback_notice = None;
+                    let vec_hits = match crate::vectors::search_vectors(
+                        vault,
+                        clean_query,
+                        domain,
+                        bm25_limit,
+                    ) {
+                        Ok(hits) => hits,
+                        Err(e) => {
+                            fallback_notice = Some(format!(
+                                "semantic ranking failed ({:#}); returning keyword ranking only.",
+                                e
+                            ));
+                            Vec::new()
+                        }
+                    };
+                    let merged = if vec_hits.is_empty() {
                         bm25_hits.into_iter().take(limit).collect()
                     } else {
                         fuse_rrf(bm25_hits, vec_hits, limit)
-                    }
+                    };
+                    (merged, fallback_notice)
                 }
             }
             #[cfg(not(feature = "vectors"))]
             {
-                bm25_hits.into_iter().take(limit).collect()
+                (
+                    bm25_hits.into_iter().take(limit).collect(),
+                    crate::vectors::degradation_note(),
+                )
             }
         }
         other => anyhow::bail!(
@@ -93,11 +134,13 @@ pub fn search_vault(
         ),
     };
 
-    if with_graph && !hits.is_empty() {
-        return attach_graph_metadata(&con, hits);
-    }
+    let hits = if with_graph && !hits.is_empty() {
+        attach_graph_metadata(&con, hits)?
+    } else {
+        hits
+    };
 
-    Ok(hits)
+    Ok(SearchOutcome { hits, notice })
 }
 
 /// Expands one query term the way the legacy engine did: prefix match plus a
@@ -251,11 +294,25 @@ fn fuse_rrf(bm25_hits: Vec<SearchHit>, vec_hits: Vec<SearchHit>, limit: usize) -
     for (rank, hit) in vec_hits.into_iter().enumerate() {
         let score = 1.0 / (k + (rank as f64 + 1.0));
         *rrf_scores.entry(hit.rel_path.clone()).or_insert(0.0) += score;
-        hit_map.entry(hit.rel_path.clone()).or_insert(hit);
+        hit_map
+            .entry(hit.rel_path.clone())
+            .and_modify(|existing| {
+                if existing.breadcrumb.is_none() {
+                    existing.breadcrumb = hit.breadcrumb.clone();
+                }
+                if existing.snippet.trim().is_empty() && !hit.snippet.trim().is_empty() {
+                    existing.snippet = hit.snippet.clone();
+                }
+            })
+            .or_insert(hit);
     }
 
     let mut ranked: Vec<(String, f64)> = rrf_scores.into_iter().collect();
-    ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    ranked.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    });
 
     ranked
         .into_iter()
@@ -270,12 +327,17 @@ fn fuse_rrf(bm25_hits: Vec<SearchHit>, vec_hits: Vec<SearchHit>, limit: usize) -
 
 fn attach_graph_metadata(con: &Connection, mut hits: Vec<SearchHit>) -> Result<Vec<SearchHit>> {
     let mut stmt_up = con.prepare(
-        "SELECT source_rel, relation_type FROM relations WHERE target_stem = ?1 LIMIT 5",
+        "SELECT DISTINCT source_rel, relation_type FROM relations WHERE target_stem = ?1 LIMIT 5",
     )?;
     let mut stmt_down = con.prepare(
-        "SELECT target_stem, relation_type FROM relations WHERE source_rel = ?1 LIMIT 5",
+        "SELECT DISTINCT target_stem, relation_type FROM relations WHERE source_rel = ?1 LIMIT 5",
     )?;
-    let mut stmt_svc = con.prepare("SELECT name, ports FROM services WHERE name = ?1 OR container_prefix = ?1 OR rel_path = ?2 LIMIT 3")?;
+    let mut stmt_svc = con.prepare(
+        "SELECT DISTINCT name, ports FROM services \
+         WHERE (name = ?1 OR container_prefix = ?1 OR rel_path = ?2) \
+           AND rel_path != ?3 \
+         LIMIT 3",
+    )?;
 
     for hit in &mut hits {
         let up_rows = stmt_up
@@ -299,15 +361,18 @@ fn attach_graph_metadata(con: &Connection, mut hits: Vec<SearchHit>) -> Result<V
             .collect::<rusqlite::Result<Vec<_>>>()?;
 
         let svc_rows = stmt_svc
-            .query_map(params![hit.stem, hit.rel_path], |r| {
-                let name = r.get::<_, String>(0)?;
-                let ports = r.get::<_, Option<String>>(1)?.unwrap_or_default();
-                if ports.is_empty() {
-                    Ok(name)
-                } else {
-                    Ok(format!("{}:{}", name, ports))
-                }
-            })?
+            .query_map(
+                params![hit.stem, hit.rel_path, DOMAIN_SERVICES_CATALOG],
+                |r| {
+                    let name = r.get::<_, String>(0)?;
+                    let ports = r.get::<_, Option<String>>(1)?.unwrap_or_default();
+                    if ports.is_empty() {
+                        Ok(name)
+                    } else {
+                        Ok(format!("{}:{}", name, ports))
+                    }
+                },
+            )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
 
         hit.graph = Some(GraphAttachment {
@@ -335,10 +400,16 @@ pub fn format_hits_compact(hits: &[SearchHit]) -> String {
             h.snippet.replace('\n', " ")
         };
         let snip_clean = ellipsize(&snip, 160);
+        let section = h
+            .breadcrumb
+            .as_deref()
+            .filter(|b| !b.is_empty())
+            .map(|b| format!("\n  Section: {}", b))
+            .unwrap_or_default();
 
         out.push(format!(
-            "\n- **{}** (`{}`) [Score: {}]: {}\n  Snippet: {}",
-            h.title, h.rel_path, h.score, h.summary, snip_clean
+            "\n- **{}** (`{}`) [Score: {}]: {}{}\n  Snippet: {}",
+            h.title, h.rel_path, h.score, h.summary, section, snip_clean
         ));
 
         if let Some(ref g) = h.graph {
@@ -395,10 +466,10 @@ fn strip_leading_sql_comments(mut s: &str) -> &str {
 
 pub fn execute_sql_query(vault: &Path, sql: &str) -> Result<Vec<serde_json::Value>> {
     let stripped = strip_leading_sql_comments(sql).trim();
-    let keyword = stripped
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
+    let keyword: String = stripped
+        .chars()
+        .take_while(|c| c.is_ascii_alphabetic())
+        .collect::<String>()
         .to_ascii_uppercase();
     if !matches!(keyword.as_str(), "SELECT" | "WITH" | "EXPLAIN") {
         anyhow::bail!("Security violation: only SELECT, WITH and EXPLAIN queries are permitted.");
@@ -419,25 +490,26 @@ pub fn execute_sql_query(vault: &Path, sql: &str) -> Result<Vec<serde_json::Valu
     con.pragma_update(None, "query_only", "ON")?;
     con.set_limit(Limit::SQLITE_LIMIT_LENGTH, SQL_MAX_VALUE_BYTES);
     con.set_limit(Limit::SQLITE_LIMIT_COLUMN, SQL_MAX_COLUMNS);
+    con.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+        AuthAction::Select | AuthAction::Recursive => Authorization::Allow,
+        AuthAction::Function { function_name } => {
+            if function_name.eq_ignore_ascii_case("load_extension") {
+                Authorization::Deny
+            } else {
+                Authorization::Allow
+            }
+        }
+        AuthAction::Read { table_name, .. } => {
+            if table_name.to_ascii_lowercase().starts_with("pragma_") {
+                Authorization::Deny
+            } else {
+                Authorization::Allow
+            }
+        }
+        _ => Authorization::Deny,
+    }));
 
-    let mut stmt = con.prepare(stripped)?;
-    if !stmt.readonly() {
-        anyhow::bail!("Security violation: query is not read-only.");
-    }
-    let col_names: Vec<String> = stmt
-        .column_names()
-        .into_iter()
-        .map(|s| s.to_string())
-        .collect();
-    if col_names.len() > SQL_MAX_COLUMNS as usize {
-        anyhow::bail!(
-            "Query returns {} columns (maximum permitted is {})",
-            col_names.len(),
-            SQL_MAX_COLUMNS
-        );
-    }
-
-    // Interrupt the query from a timer thread; dropping `done` cancels the timer.
+    // Interrupt both prepare (recursive CTE planning) and row stepping via timer thread.
     let interrupt = con.get_interrupt_handle();
     let (done, cancelled) = mpsc::channel::<()>();
     let timer = std::thread::spawn(move || {
@@ -446,10 +518,42 @@ pub fn execute_sql_query(vault: &Path, sql: &str) -> Result<Vec<serde_json::Valu
             interrupt.interrupt();
         }
     });
-    let outcome = collect_rows(&mut stmt, &col_names);
+    let outcome = (|| -> Result<Vec<serde_json::Value>> {
+        let mut stmt = con.prepare(stripped)?;
+        if !stmt.readonly() {
+            anyhow::bail!("Security violation: query is not read-only.");
+        }
+        let col_names: Vec<String> = stmt
+            .column_names()
+            .into_iter()
+            .map(|s| s.to_string())
+            .collect();
+        if col_names.len() > SQL_MAX_COLUMNS as usize {
+            anyhow::bail!(
+                "Query returns {} columns (maximum permitted is {})",
+                col_names.len(),
+                SQL_MAX_COLUMNS
+            );
+        }
+        collect_rows(&mut stmt, &col_names)
+    })();
     drop(done);
     let _ = timer.join();
-    outcome.with_context(|| format!("query failed or was interrupted (limit {SQL_DEADLINE_SECS}s)"))
+    outcome.map_err(|err| {
+        if let Some(rusqlite::Error::SqliteFailure(sqlite_err, _)) =
+            err.downcast_ref::<rusqlite::Error>()
+        {
+            if sqlite_err.code == rusqlite::ErrorCode::OperationInterrupted {
+                return anyhow::anyhow!("query interrupted (limit {SQL_DEADLINE_SECS}s): {err}");
+            }
+            if sqlite_err.code == rusqlite::ErrorCode::AuthorizationForStatementDenied {
+                return anyhow::anyhow!(
+                    "Security violation: query is not authorized (read-only): {err}"
+                );
+            }
+        }
+        err
+    })
 }
 
 /// Comment- and quote-aware scanner returning `true` when `sql` contains more
@@ -527,7 +631,10 @@ fn collect_rows(
 
     while let Some(row) = rows.next()? {
         if results.len() >= MAX_SQL_ROWS {
-            break;
+            anyhow::bail!(
+                "Query returned more than {} rows (safety ceiling); narrow WHERE clause or add LIMIT",
+                MAX_SQL_ROWS
+            );
         }
         let mut obj = serde_json::Map::new();
         for (i, name) in col_names.iter().enumerate() {
@@ -543,8 +650,8 @@ fn collect_rows(
                 }
                 rusqlite::types::ValueRef::Blob(b) => {
                     let s = format!("<blob len={}>", b.len());
-                    let len = s.len();
-                    (serde_json::Value::String(s), len)
+                    let charged = b.len().max(s.len());
+                    (serde_json::Value::String(s), charged)
                 }
             };
             total_bytes = total_bytes.saturating_add(name.len() + cell_bytes + 4);
@@ -554,7 +661,19 @@ fn collect_rows(
                     SQL_MAX_TOTAL_BYTES
                 );
             }
-            obj.insert(name.clone(), json_val);
+            let key = if !obj.contains_key(name) {
+                name.clone()
+            } else {
+                let mut suffix = 2usize;
+                loop {
+                    let candidate = format!("{}_{}", name, suffix);
+                    if !obj.contains_key(&candidate) {
+                        break candidate;
+                    }
+                    suffix += 1;
+                }
+            };
+            obj.insert(key, json_val);
         }
         results.push(serde_json::Value::Object(obj));
     }
@@ -640,13 +759,28 @@ pub fn get_keypath(vault: &Path, keypath: &str) -> Result<serde_json::Value> {
         let parts = split_keypath_segments(rest);
         if !parts.is_empty() {
             let mut stmt = con.prepare(
-                "SELECT metadata_json FROM entities WHERE stem = ?1 OR rel_path = ?1 LIMIT 1",
+                "SELECT metadata_json, rel_path FROM entities WHERE stem = ?1 OR rel_path = ?1 LIMIT 2",
             )?;
             for i in (1..=parts.len()).rev() {
                 let candidate_stem = parts[..i].join(".");
-                let mut rows = stmt.query(params![candidate_stem])?;
-                if let Some(row) = rows.next()? {
-                    let raw: String = row.get(0)?;
+                let matches: Vec<(String, String)> = stmt
+                    .query_map(params![candidate_stem], |row| {
+                        Ok((row.get(0)?, row.get(1)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                if matches.len() > 1 {
+                    let paths = matches
+                        .iter()
+                        .map(|(_, p)| p.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    anyhow::bail!(
+                        "Entity stem '{}' is ambiguous ({}); specify the vault-relative path instead",
+                        candidate_stem,
+                        paths
+                    );
+                }
+                if let Some((raw, _rel)) = matches.into_iter().next() {
                     let cur: serde_json::Value = serde_json::from_str(&raw).with_context(|| {
                         format!(
                             "Entity '{}' carries unreadable metadata_json",
@@ -667,7 +801,7 @@ pub fn get_keypath(vault: &Path, keypath: &str) -> Result<serde_json::Value> {
     let parts = split_keypath_segments(clean_key);
     for i in (1..=parts.len()).rev() {
         let candidate_stem = parts[..i].join(".");
-        if let Some(note_path) = resolve_note_file(vault, &candidate_stem) {
+        if let Some(note_path) = resolve_note_file_optional_unique(vault, &candidate_stem)? {
             let content = read_note_utf8(&note_path)?;
             let (fm, _) = parse_frontmatter(&content).with_context(|| {
                 format!("Note '{}' has invalid frontmatter", note_path.display())

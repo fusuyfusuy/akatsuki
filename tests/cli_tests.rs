@@ -127,4 +127,37 @@ true
         .assert()
         .success()
         .stdout(predicate::str::contains("Test Ingress Service"));
+
+    // List with --limit and hyphenated values on set/log
+    Command::cargo_bin("akatsuki")
+        .unwrap()
+        .args(["--vault"])
+        .arg(vault_path)
+        .args(["list", "--limit", "1", "--json"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Test-Ingress-Service"));
+
+    Command::cargo_bin("akatsuki")
+        .unwrap()
+        .args(["--vault"])
+        .arg(vault_path)
+        .args([
+            "set",
+            "Test-Ingress-Service",
+            "--key",
+            "summary",
+            "--value",
+            "- Leading hyphen note",
+        ])
+        .assert()
+        .success();
+
+    Command::cargo_bin("akatsuki")
+        .unwrap()
+        .args(["--vault"])
+        .arg(vault_path)
+        .args(["log", "-p", "akatsuki", "-s", "- hyphenated summary"])
+        .assert()
+        .success();
 }

@@ -1,11 +1,11 @@
 # Project Memory
 
 ## Active Epics & Scale
-- Scale: Native compiled Rust knowledge secretariat (akatsuki v0.2.4, ~6.7k LOC Rust across storage, index, search, vectors, graph, mutations, verify, mcp, cli; legacy `python/` retired).
-- Architecture: Dual-layer Markdown Git source-of-truth with SQLite WAL projection (`.akatsuki/cache.db`, schema version 0.2.4 auto-rebuilt on mismatch), parallel Blake3 content-hash change detection via Rayon, optional pure-Rust Candle embeddings (`intfloat/multilingual-e5-small`) behind `--features vectors` fused with BM25 through RRF, and a native JSON-RPC 2.0 MCP stdio server (JSONL + `Content-Length`) with 20 tools and 6+1 `akatsuki://` resources.
+- Scale: Native compiled Rust knowledge secretariat (akatsuki v0.2.5, ~8.2k LOC Rust across storage, index, search, vectors, graph, mutations, verify, mcp, cli; legacy `python/` retired).
+- Architecture: Dual-layer Markdown Git source-of-truth with SQLite WAL projection (`.akatsuki/cache.db`, schema version 0.2.5 with `fts_rowid` O(log N) FTS5 deletes, auto-rebuilt on mismatch), parallel Blake3 content-hash change detection via Rayon, optional pure-Rust Candle embeddings (`intfloat/multilingual-e5-small`) behind `--features vectors` fused with BM25 through RRF, SQLite authorizer read-only SQL sandbox, and a native JSON-RPC 2.0 MCP stdio server (JSONL + fail-closed `Content-Length`) with 20 tools (all <=3.8 KB valid JSON/text) and 6+1 `akatsuki://` resources (<=64 KB valid JSON/text).
 
 ## KNOWN DEBT (open only — one line per item, delete when done)
-# Deliberate gaps get ledger lines: - accepted <what> <- <why> -> <trigger>
+<!-- Deliberate gaps: - accepted <what> <- <why> -> <trigger> -->
 
 - e5-small weights (~470 MB) unprovisioned in GitHub Actions <- CI runner cache budget -> when full vector-embedding integration tests must run in CI
 - nested frontmatter keypaths lose YAML comments/order <- serde_yaml roundtrip fallback -> when users report comment loss on nested map edits

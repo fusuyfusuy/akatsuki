@@ -43,8 +43,8 @@ akatsuki write    <path> --content <content> [--overwrite] [--raw] [--json]
 akatsuki services [--json]
 akatsuki projects [--json]
 akatsuki daily    [--date <YYYY-MM-DD>] [--json]
-akatsuki log      --project <proj> --summary <sum> [--device <dev>] [--json]
-akatsuki list     [--domain <d>] [--json]                              # alias: ls
+akatsuki log      [--project <proj>] --summary <sum> [--device <dev>] [--json]
+akatsuki list     [--domain <d>] [--limit <N>] [--json]                # alias: ls
 akatsuki lint     [--json]
 akatsuki verify   [--json]
 akatsuki reconcile [--dry-run] [--json]
@@ -52,7 +52,7 @@ akatsuki setup-models
 akatsuki mcp      [--vault <dir>]
 ```
 
-`--content` accepts values starting with `-` (pass markdown bullets literally).
+`--content`, `--value`, and `--summary` accept values starting with `-` (pass markdown bullets or negative numbers literally).
 `--mode` is validated: an unknown mode is a CLI error (exit 2), never a silent fallback.
 
 ---
@@ -114,7 +114,7 @@ ORIENT -> CONTRACT -> MAP/BLAST -> MUTATE -> VERIFY -> LOG
 
 ### `blast` / `map` — Dependency & Traversal
 - `blast <target>`: upstream dependents, downstream dependencies, boundary sinks (container, ports, host, network).
-- `map <target> [--depth 1..5] [--direction up|down|both]`: ASCII tree with `[relation]` prefixes and ` ↺ (cycle)` markers; `--json` emits `{target, rel_path, depth, direction, downstream[], upstream[], boundary_sinks[]}` where each node is `{stem, rel_path, rel_type, cycle, children[]}`.
+- `map <target> [--depth 1..5] [--direction up|down|both]`: ASCII tree with `[relation]` prefixes and ` ↺ (cycle)` markers; `--json` emits `{target, rel_path, depth, direction, truncated, downstream[], upstream[], boundary_sinks[]}` where each node is `{stem, rel_path, rel_type, cycle, children[]}`.
 
 ### `test` — Invariant Verification Runner
 - Extracts and executes ` ```bash:verify ` blocks against live infrastructure with the vault as cwd.
@@ -138,46 +138,109 @@ ORIENT -> CONTRACT -> MAP/BLAST -> MUTATE -> VERIFY -> LOG
 - `log`: appends `- **HH:MM** [device]: [project] summary` chronologically.
 
 ### `list`, `lint` & `verify` — Vault Health Gates
-- `list [--domain d]`: `rel_path`, `stem`, `title`, `type`, `summary`, `status`, `tags`.
-- `lint`: strict YAML plus per-type required fields (`project` needs `status` + `tags`; `system|daily|agent|config|script|reference` need `tags`; `moc|note` need `title, date, type, summary`), and syntax checks for raw assets under `50-Configs/` and `60-Scripts/` (`.yaml`, `.json`, `.sh`). `bash:verify` blocks that invoke repo unit tests are a boundary violation.
+- `list [--domain d] [--limit N]`: `rel_path`, `stem`, `title`, `type`, `summary`, `status`, `tags`.
+- `lint`: strict YAML plus per-type required fields (`project` needs `status` + `tags`; `system|daily|agent|config|script|reference|adr|report|specification` need `tags`; `moc|note` need `title, date, type, summary`; valid `YYYY-MM-DD` date, banned plugin blocks), and syntax checks for raw assets under `50-Configs/` and `60-Scripts/` (`.yaml`, `.json`, `.sh`). `bash:verify` blocks that invoke repo unit tests are a boundary violation.
 - `verify`: broken wikilinks, broken markdown links, orphan notes, and notes a domain MOC fails to index.
 
 ### `reconcile` — Projection Rebuild & Repair
 - Syncs the projection (Blake3 content hashes, Rayon-parallel scan), auto-quotes broken frontmatter scalars containing `": "`, appends unindexed notes to their domain MOC, garbage-collects orphan vectors, and embeds changed notes when the vector feature is available.
 - `--dry-run` reports every action it would take and writes nothing (including no index mutation).
-- Notes whose frontmatter cannot be parsed are skipped by the projection and reported in `parse_errors` (and fail `lint`) — never silently dropped.
+- Notes whose frontmatter cannot be parsed are indexed with empty metadata for body search while reported in `parse_errors` (and fail `lint` and mutations) — never silently dropped.
 
 ---
 
-## MCP SERVER & TOOL DUALITY
+## MCP SERVER, `kb-mcp` BATCH BRIDGE & `--json` CONTRACTS (`.d.ts`)
 
-Run stdio daemon: `akatsuki mcp [--vault <dir>]` (supports both newline-delimited JSON-RPC and `Content-Length` stdio framing). Every tool call is panic-isolated (`catch_unwind` returns JSON-RPC `-32603` internal error; domain errors return `isError: true`). Messages without an `id` are notifications and receive no reply.
+Run stdio daemon: `akatsuki mcp [--vault <dir>]` (supports both JSONL and `Content-Length` stdio framing). Every tool call is panic-isolated (`catch_unwind` returns JSON-RPC `-32603` internal error; domain errors return `isError: true`). Messages without an `id` are notifications and receive no reply. Booleans and numbers are accepted in JSON, integral, or string form (`"dry_run": "true"` behaves as `true`). MCP resources (`resources/list`, `resources/templates/list`, `resources/read`) expose `akatsuki://services|projects|operator|daily|invariants|index` and `akatsuki://{note}` (64 KB ceiling).
 
-| MCP Tool | CLI Equivalent | Key Arguments |
-| :--- | :--- | :--- |
-| `akatsuki_search` | `akatsuki search` | `query`, `mode`, `domain`, `limit`, `with_graph` |
-| `akatsuki_read` | `akatsuki read` | `note` (or `path`, `target`), `section`, `toc`, `budget` |
-| `akatsuki_contract` | `akatsuki contract` | `note` (or `target`, `path`) |
-| `akatsuki_blast` | `akatsuki blast` | `target` (or `note`, `path`) |
-| `akatsuki_map` | `akatsuki map` | `target` (or `note`, `path`), `depth`, `direction` |
-| `akatsuki_services` | `akatsuki services` | *(none)* |
-| `akatsuki_projects` | `akatsuki projects` | *(none)* |
-| `akatsuki_record_log` | `akatsuki log` | `project`, `summary`, `device` |
-| `akatsuki_write_note` | `akatsuki write` | `path`, `content`, `overwrite`, `raw` |
-| `akatsuki_get` | `akatsuki get` | `key` (or `keypath`) |
-| `akatsuki_query` | `akatsuki query` | `sql` |
-| `akatsuki_set` | `akatsuki set` | `note`, `key`, `value` |
-| `akatsuki_append_section` | `akatsuki append` | `note`, `heading`, `content` |
-| `akatsuki_replace_section` | `akatsuki replace` | `note`, `heading`, `content` |
-| `akatsuki_daily` | `akatsuki daily` | `date` |
-| `akatsuki_lint` | `akatsuki lint` | *(none)* |
-| `akatsuki_verify` | `akatsuki verify` | *(none)* |
-| `akatsuki_test` | `akatsuki test` | `note`, `dry_run` |
-| `akatsuki_reconcile` | `akatsuki reconcile` | `dry_run` |
-| `akatsuki_list_notes` | `akatsuki list` | `domain`, `limit` |
+### 1. Eliminating the Lazy MCP Schema Tax (`kb-mcp` CLI & `--json` Pipe Mode)
+To avoid multi-turn lazy MCP schema lookups (`read_file` on `<tool>.json` $\to$ `call_mcp_tool`), chain `akatsuki <cmd> --json` or invoke `~/.local/bin/kb-mcp` directly inside a single script (`AGENTS(7)` §5):
+```shell
+kb-mcp <tool_name> ['<json_args>']                       # Single RPC (akatsuki_*, ejder_*, barnacular_*)
+kb-mcp --batch '[["ejder_search", {"query":"x"}], ...]'  # Parallel fan-out -> Array<{tool, ok, output}>
+```
 
-Booleans and numbers are accepted in JSON, integral, or string form (`"dry_run": "true"` behaves as `true`).
-MCP resources (`resources/list`, `resources/templates/list`, `resources/read`) expose `akatsuki://services`, `akatsuki://projects`, `akatsuki://operator`, `akatsuki://daily`, `akatsuki://invariants`, `akatsuki://index`, and `akatsuki://{note}` (64 KB ceiling).
+### 2. `akatsuki --json` Stdout & `knowledge-base` Tool Signatures (`.d.ts`)
+```ts
+declare namespace akatsuki {
+  // CLI: akatsuki search <q> [--domain d] [--limit N] [--mode hybrid|bm25|vector] [--with-graph] --json
+  type SearchJson = Array<{
+    rel_path: string; stem: string; domain: string; title: string; summary: string; score: number; snippet: string;
+    breadcrumb?: string; graph?: { upstream: string[]; downstream: string[]; services: string[] };
+  }>;
+  // CLI: akatsuki contract <note> --json
+  type ContractJson = {
+    stem: string; rel_path: string; title: string; note_type: string; summary: string;
+    status: string | null; repo: string | null; host: string | null; network: string | null;
+    ports: string[]; relations: Array<{ relation_type: string; target: string }>;
+    invariants: string[]; dependencies: string[]; dependents: string[]; verifications: string[];
+  };
+  // CLI: akatsuki read <note> [--section s | --toc] [--budget N] --json
+  type ReadJson = { path: string; content: string } | { path: string; note: string; toc: string[] };
+  // CLI: akatsuki blast <target> --json | akatsuki map <target> [--depth N] [--direction up|down|both] --json
+  interface BoundarySink { name: string; ports: string; host: string; network: string; rel_path: string; container_prefix?: string }
+  interface MapNode { stem: string; rel_path: string; rel_type: string; cycle: boolean; children: MapNode[] }
+  type BlastJson = {
+    target: string; upstream: Array<{ source_rel: string; relation_type: string }>;
+    downstream: Array<{ target_stem: string; relation_type: string }>; boundary_sinks: BoundarySink[];
+  };
+  type MapJson = { target: string; rel_path: string; depth: number; direction: string; truncated: boolean; downstream: MapNode[]; upstream: MapNode[]; boundary_sinks: BoundarySink[] };
+  // CLI: akatsuki services --json | akatsuki projects --json | akatsuki list [--domain d] --json
+  type ServicesJson = Array<{ name: string; container_prefix: string; ports: string; replicas: string; role: string; host: string; network: string }>;
+  type ProjectsJson = Array<{ stem: string; title: string; status: string | null; repo: string | null; host: string | null; network: string | null; summary: string | null }>;
+  type ListJson     = Array<{ rel_path: string; stem: string; title: string; type: string; summary: string; status: string; tags: string[] }>;
+  // CLI: akatsuki lint --json | akatsuki verify --json
+  type LintJson   = { passed: boolean; total_notes: number; errors: string[] };
+  type VerifyJson = { passed: boolean; broken_wikilinks: [string, string][]; broken_markdown_links: [string, string][]; orphan_notes: string[] };
+}
+
+declare namespace kb_mcp {
+  // Akatsuki tools (also available natively via `akatsuki <subcmd>`)
+  function akatsuki_search(args: { query: string; mode?: "hybrid" | "bm25" | "vector"; domain?: string; limit?: number; with_graph?: boolean }): string;
+  function akatsuki_contract(args: { note: string }): string;
+  function akatsuki_read(args: { note: string; section?: string; toc?: boolean; budget?: number }): string;
+  function akatsuki_blast(args: { target: string }): string;
+  function akatsuki_map(args: { target: string; depth?: number; direction?: "up" | "down" | "both" }): string;
+  function akatsuki_services(): string;
+  function akatsuki_projects(): string;
+  function akatsuki_record_log(args: { project?: string; summary: string; device?: string }): string;
+  function akatsuki_write_note(args: { path: string; content: string; overwrite?: boolean; raw?: boolean }): string;
+  function akatsuki_get(args: { key: string }): string;
+  function akatsuki_query(args: { sql: string }): string;
+  function akatsuki_set(args: { note: string; key: string; value: unknown }): string;
+  function akatsuki_append_section(args: { note: string; heading: string; content: string }): string;
+  function akatsuki_replace_section(args: { note: string; heading: string; content: string }): string;
+  function akatsuki_daily(args?: { date?: string }): string;
+  function akatsuki_lint(): string;
+  function akatsuki_verify(): string;
+  function akatsuki_test(args?: { note?: string; target?: string; dry_run?: boolean }): string;
+  function akatsuki_reconcile(args?: { dry_run?: boolean }): string;
+  function akatsuki_list_notes(args?: { domain?: string; limit?: number }): string;
+
+  // Ejder (Personal/Tasks Vault) tools — invoke via `kb-mcp ejder_<fn> '<json>'`
+  function ejder_search(args: { query: string; realm?: string; mode?: string; limit?: number }): string;
+  function ejder_read(args: { note: string; section?: string }): string;
+  function ejder_daily(args?: { date?: string; section?: string }): string;
+  function ejder_append_daily(args: { entry: string; date?: string; section?: string }): string;
+  function ejder_list_tasks(args?: { status?: string; realm?: string; note?: string; query?: string; date?: string; limit?: number }): string;
+  function ejder_manage_task(args: { action: string; task: string; new_task?: string; note?: string; section?: string; priority?: string; due_date?: string; start_date?: string; date?: string; tags?: string[] }): string;
+  function ejder_write_note(args: { realm: string; rel_path: string; title: string; content: string; summary?: string; tags?: string[]; aliases?: string[]; overwrite?: boolean }): string;
+  function ejder_update_section(args: { note: string; section: string; content: string; mode?: string; heading_level?: number; create_section_if_missing?: boolean }): string;
+  function ejder_patch_note(args: { note: string; target_text: string; replacement_text: string; allow_multiple?: boolean }): string;
+  function ejder_delete_note(args: { note: string; trash?: boolean }): string;
+  function ejder_reconcile(args?: { force?: boolean }): string;
+
+  // Barnacular (Knowledge Graph / Literature) tools — invoke via `kb-mcp barnacular_<fn> '<json>'`
+  function barnacular_search(args: { query: string; type?: string; limit?: number }): string;
+  function barnacular_read(args: { note: string; section?: string }): string;
+  function barnacular_context_pack(args: { topic_or_node: string; query?: string; max_tokens?: number }): string;
+  function barnacular_graph_walk(args: { node: string; depth?: number; tier?: number }): string;
+  function barnacular_find_paths(args: { source: string; target: string; max_depth?: number; include_mentions?: boolean }): string;
+  function barnacular_status(args?: { limit?: number }): string;
+  function barnacular_sweep(args?: { max_items?: number }): string;
+  function barnacular_reconcile(args?: { force?: boolean }): string;
+}
+```
 
 ---
 

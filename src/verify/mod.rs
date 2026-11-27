@@ -12,10 +12,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use walkdir::WalkDir;
 
-use crate::constants::{DOMAIN_MOCS, ROOT_ANCHORS};
+use crate::constants::{DOMAIN_MOCS, IGNORED_VAULT_DIRS, ROOT_ANCHORS};
 use crate::index::{open_cache_db, sync_vault_index, sync_vault_index_dry_run, SyncReport};
 use crate::storage::{
-    parse_frontmatter, read_note_utf8, strip_fenced_code, write_atomic, VaultLock,
+    contained_path, extract_fenced_blocks, parse_frontmatter, percent_decode, read_note_utf8,
+    strip_fenced_code, strip_inline_code, write_atomic, VaultLock,
 };
 
 /// Default hard ceiling for a single embedded invariant assertion.
@@ -49,8 +50,11 @@ fn invariant_timeout() -> Result<Duration> {
 fn linkable_notes(vault: &Path) -> Result<Vec<(String, PathBuf)>> {
     let mut notes = Vec::new();
     let walker = WalkDir::new(vault).into_iter().filter_entry(|e| {
-        e.depth() == 0
-            || (!e.file_name().to_string_lossy().starts_with('.') && e.file_name() != "_templates")
+        if e.depth() == 0 {
+            return true;
+        }
+        let name = e.file_name().to_string_lossy();
+        !name.starts_with('.') && !IGNORED_VAULT_DIRS.iter().any(|ig| *ig == name)
     });
     for entry in walker {
         let entry = entry.with_context(|| format!("Failed to walk {}", vault.display()))?;
@@ -142,24 +146,15 @@ fn repo_test_regex() -> &'static Regex {
     })
 }
 
-fn verify_block_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?s)```bash:verify\s*\r?\n(.*?)\r?\n```").expect("valid regex"))
-}
-
 pub fn lint_vault(vault: &Path) -> Result<LintReport> {
     let mut con = open_cache_db(vault)?;
     let sync = sync_vault_index(vault, &mut con)?;
 
     let repo_test_re = repo_test_regex();
-    let verify_re = verify_block_regex();
 
     let mut errors = Vec::new();
-    let mut parse_failed_rels = HashSet::new();
+    let parse_failed_rels = &sync.parse_error_rels;
     for err in &sync.parse_errors {
-        if let Some((rel, _)) = err.split_once(": ") {
-            parse_failed_rels.insert(rel.to_string());
-        }
         errors.push(err.clone());
     }
 
@@ -185,9 +180,8 @@ pub fn lint_vault(vault: &Path) -> Result<LintReport> {
                 .with_context(|| format!("Corrupt metadata_json for '{}'", rel))?;
             let needed: &[&str] = match note_type.as_str() {
                 "project" => &["title", "date", "type", "tags", "summary", "status"],
-                "system" | "daily" | "agent" | "config" | "script" | "reference" => {
-                    &["title", "date", "type", "tags", "summary"]
-                }
+                "system" | "daily" | "agent" | "config" | "script" | "reference" | "adr"
+                | "report" | "specification" => &["title", "date", "type", "tags", "summary"],
                 _ => &["title", "date", "type", "summary"],
             };
             let missing: Vec<&str> = needed
@@ -203,17 +197,59 @@ pub fn lint_vault(vault: &Path) -> Result<LintReport> {
                     missing.join(", ")
                 ));
             }
-
-            let note_path = vault.join(&rel);
-            if !note_path.exists() {
-                continue;
+            for text_field in ["title", "summary"] {
+                if let Some(val) = meta.get(text_field) {
+                    if !val.is_null() && !val.is_string() {
+                        errors.push(format!(
+                            "'{}': Field '{}' must be a string",
+                            rel, text_field
+                        ));
+                    }
+                }
             }
+            if let Some(raw_date) = meta.get("date") {
+                if !raw_date.is_null() {
+                    match raw_date.as_str() {
+                        Some(date_val) if !date_val.trim().is_empty() => {
+                            if chrono::NaiveDate::parse_from_str(date_val.trim(), "%Y-%m-%d")
+                                .is_err()
+                            {
+                                errors.push(format!(
+                                    "'{}': Field 'date' must use YYYY-MM-DD format (found '{}')",
+                                    rel,
+                                    date_val.trim()
+                                ));
+                            }
+                        }
+                        Some(_) => {}
+                        None => {
+                            errors.push(format!(
+                                "'{}': Field 'date' must be a YYYY-MM-DD string (found {})",
+                                rel, raw_date
+                            ));
+                        }
+                    }
+                }
+            }
+
+            let Some(note_path) = contained_path(vault, &rel).filter(|p| p.exists()) else {
+                continue;
+            };
             match read_note_utf8(&note_path) {
                 Ok(text) => match parse_frontmatter(&text) {
                     Ok((_, body)) => {
-                        for cap in verify_re.captures_iter(&body) {
-                            let cmd = &cap[1];
-                            if repo_test_re.is_match(cmd) {
+                        if !extract_fenced_blocks(&body, "tasks").is_empty()
+                            || !extract_fenced_blocks(&body, "dataviewjs").is_empty()
+                            || strip_inline_code(&strip_fenced_code(&body)).contains("<%")
+                        {
+                            errors.push(format!(
+                                "'{}': Prohibited Obsidian plugin block or Templater macro (tasks/dataviewjs/<%)",
+                                rel
+                            ));
+                        }
+                        for cmd in extract_fenced_blocks(&body, "bash:verify") {
+                            let active = strip_shell_comments(&cmd);
+                            if repo_test_re.is_match(&active) {
                                 errors.push(format!(
                                     "'{}': Boundary violation: bash:verify block invokes repo unit tests ('{}'). Akatsuki tests strictly machine invariants (ports, containers, daemons).",
                                     rel, cmd.trim()
@@ -227,7 +263,7 @@ pub fn lint_vault(vault: &Path) -> Result<LintReport> {
             }
         }
     }
-    let total_notes = indexed_rels.union(&parse_failed_rels).count();
+    let total_notes = indexed_rels.union(parse_failed_rels).count();
 
     for (rel, abs) in raw_asset_files(vault)? {
         let ext = abs.extension().and_then(|e| e.to_str()).unwrap_or("");
@@ -256,8 +292,8 @@ pub fn lint_vault(vault: &Path) -> Result<LintReport> {
                     errors.push(format!("'{}': JSON syntax error: {}", rel, e));
                 }
             }
-            "sh" => {
-                if let Ok(out) = Command::new("bash").arg("-n").arg(&abs).output() {
+            "sh" => match Command::new("bash").arg("-n").arg(&abs).output() {
+                Ok(out) => {
                     if !out.status.success() {
                         errors.push(format!(
                             "'{}': Bash syntax error: {}",
@@ -266,7 +302,13 @@ pub fn lint_vault(vault: &Path) -> Result<LintReport> {
                         ));
                     }
                 }
-            }
+                Err(e) => {
+                    errors.push(format!(
+                        "'{}': Failed to spawn bash -n for syntax check: {}",
+                        rel, e
+                    ));
+                }
+            },
             // Python syntax cannot be checked in-process; skip silently.
             "py" => {}
             _ => {}
@@ -297,12 +339,10 @@ struct LinkAudit {
     unindexed: Vec<(String, String)>,
 }
 
-fn link_audit_regexes() -> (&'static Regex, &'static Regex, &'static Regex) {
-    static INLINE: OnceLock<Regex> = OnceLock::new();
+fn link_audit_regexes() -> (&'static Regex, &'static Regex) {
     static WIKILINK: OnceLock<Regex> = OnceLock::new();
     static MDLINK: OnceLock<Regex> = OnceLock::new();
     (
-        INLINE.get_or_init(|| Regex::new(r"`+[^`\n]+`+").expect("valid inline regex")),
         WIKILINK.get_or_init(|| {
             Regex::new(r"\[\[([^\]\|]+)(?:\|[^\]]+)?\]\]").expect("valid wikilink regex")
         }),
@@ -311,27 +351,6 @@ fn link_audit_regexes() -> (&'static Regex, &'static Regex, &'static Regex) {
                 .expect("valid mdlink regex")
         }),
     )
-}
-
-fn percent_decode(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (
-                (bytes[i + 1] as char).to_digit(16),
-                (bytes[i + 2] as char).to_digit(16),
-            ) {
-                out.push(((hi << 4) | lo) as u8);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Audits the vault's link graph by walking the markdown files themselves.
@@ -357,7 +376,7 @@ fn audit_links(vault: &Path) -> Result<LinkAudit> {
         inbound.insert(rel.clone(), HashSet::new());
     }
 
-    let (inline_re, wikilink_re, mdlink_re) = link_audit_regexes();
+    let (wikilink_re, mdlink_re) = link_audit_regexes();
 
     let mut broken = Vec::new();
     let mut broken_markdown = Vec::new();
@@ -373,7 +392,7 @@ fn audit_links(vault: &Path) -> Result<LinkAudit> {
 
         // Strip code blocks so documented examples are not audited as real links.
         let without_fences = strip_fenced_code(&text);
-        let clean = inline_re.replace_all(&without_fences, "");
+        let clean = strip_inline_code(&without_fences);
 
         for cap in wikilink_re.captures_iter(&clean) {
             let whole = cap.get(0).context("wikilink match without a full span")?;
@@ -391,13 +410,21 @@ fn audit_links(vault: &Path) -> Result<LinkAudit> {
             if without_anchor.is_empty() {
                 continue;
             }
-            let norm = without_anchor
-                .replace('\\', "/")
-                .trim_start_matches("./")
+            let norm_clean = without_anchor.replace('\\', "/");
+            let norm_stripped = norm_clean.trim_start_matches("./");
+            let norm = norm_stripped
                 .strip_suffix(".md")
-                .unwrap_or(without_anchor)
-                .replace('\\', "/")
+                .unwrap_or(norm_stripped)
                 .to_lowercase();
+            let is_embed = whole.start() >= 1 && clean.as_bytes()[whole.start() - 1] == b'!';
+            let has_non_md_ext = !norm_stripped.ends_with(".md")
+                && Path::new(norm_stripped)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| !ext.is_empty());
+            if is_embed && has_non_md_ext {
+                continue;
+            }
             if let Some(target_rel) = rels.get(&norm) {
                 if let Some(sources) = inbound.get_mut(target_rel) {
                     sources.insert(src_rel.clone());
@@ -418,7 +445,7 @@ fn audit_links(vault: &Path) -> Result<LinkAudit> {
                         }
                     }
                 }
-            } else if let Some(target_rels) = stems.get(&file_stem_lower(&norm)) {
+            } else if let Some(target_rels) = stems.get(&norm) {
                 for target_rel in target_rels {
                     if let Some(sources) = inbound.get_mut(target_rel) {
                         sources.insert(src_rel.clone());
@@ -448,6 +475,8 @@ fn audit_links(vault: &Path) -> Result<LinkAudit> {
                             if let Some(sources) = inbound.get_mut(&target_rel) {
                                 sources.insert(src_rel.clone());
                             }
+                        } else if !resolved.is_dir() {
+                            broken_markdown.push((src_rel.clone(), target.to_string()));
                         }
                     }
                     Err(_) => broken_markdown.push((src_rel.clone(), target.to_string())),
@@ -465,7 +494,7 @@ fn audit_links(vault: &Path) -> Result<LinkAudit> {
 
     let mut orphans = Vec::new();
     for (rel, _) in &notes {
-        if is_root_anchor(rel) || rel.starts_with("01-Daily/") {
+        if is_root_anchor(rel) || rel.starts_with("01-Daily/") || rel.starts_with("_bridge/") {
             continue;
         }
         if rel.starts_with("50-Configs/") && !rel.ends_with("Configs-MOC.md") {
@@ -630,16 +659,19 @@ fn quote_colon_scalars(text: &str, rel: &str, actions: &mut Vec<String>) -> Opti
     Some(new_content)
 }
 
-/// True for a `key: |` / `key: >` line (optional chomping/indent indicators).
+/// True for a `key: |` / `key: >` line (optional chomping/indent indicators and trailing `# comment`).
 fn is_block_scalar_header(line: &str) -> bool {
     let Some((_, value)) = line.split_once(':') else {
         return false;
     };
     let value = value.trim();
-    value.starts_with(['|', '>'])
-        && value[1..]
-            .chars()
-            .all(|c| matches!(c, '+' | '-' | '0'..='9'))
+    let Some(rest) = value.strip_prefix(['|', '>']) else {
+        return false;
+    };
+    let after_indicators = rest.trim_start_matches(|c| matches!(c, '+' | '-' | '0'..='9'));
+    after_indicators.is_empty()
+        || (after_indicators.starts_with(char::is_whitespace)
+            && after_indicators.trim_start().starts_with('#'))
 }
 
 /// Reconciles the vault with its projection: quotes colon-bearing frontmatter scalars,
@@ -677,18 +709,22 @@ pub fn reconcile_vault(vault: &Path, dry_run: bool) -> Result<ReconcileReport> {
     }
 
     for (rel, parent_moc_rel) in audit_links(vault)?.unindexed {
-        let parent_moc = vault.join(&parent_moc_rel);
-        if !parent_moc.exists() {
+        let Some(parent_moc) = contained_path(vault, &parent_moc_rel).filter(|p| p.is_file())
+        else {
             continue;
-        }
-        let mut moc_text = fs::read_to_string(&parent_moc)
+        };
+        let mut moc_text = read_note_utf8(&parent_moc)
             .with_context(|| format!("Failed to read MOC {}", parent_moc.display()))?;
         let stem = file_stem_of(&rel);
-        let target_link = format!("[[{}]]", rel.strip_suffix(".md").unwrap_or(&rel));
-        let stem_link = format!("[[{stem}]]");
-        let moc_uncode = strip_fenced_code(&moc_text).to_lowercase();
-        if moc_uncode.contains(&target_link.to_lowercase())
-            || moc_uncode.contains(&stem_link.to_lowercase())
+        let rel_no_md = rel.strip_suffix(".md").unwrap_or(&rel);
+        let target_link = format!("[[{rel_no_md}]]");
+        let moc_uncode = strip_inline_code(&strip_fenced_code(&moc_text)).to_lowercase();
+        let rel_lower = rel_no_md.to_lowercase();
+        let stem_lower = stem.to_lowercase();
+        if moc_uncode.contains(&format!("[[{rel_lower}]]"))
+            || moc_uncode.contains(&format!("[[{rel_lower}|"))
+            || moc_uncode.contains(&format!("[[{stem_lower}]]"))
+            || moc_uncode.contains(&format!("[[{stem_lower}|"))
         {
             continue;
         }
@@ -753,14 +789,18 @@ pub fn run_verification_tests(
     note_filter: Option<&str>,
     dry_run: bool,
 ) -> Result<TestReport> {
-    if !dry_run {
-        let _ = invariant_env_mode()?;
-    }
+    let _ = invariant_timeout()?;
+    let _ = invariant_env_mode()?;
     let mut con = open_cache_db(vault)?;
     let _ = sync_vault_index(vault, &mut con)?;
 
     let sql = if note_filter.is_some() {
-        "SELECT source_rel, command FROM verifications WHERE source_rel LIKE ?1 ESCAPE '\\'"
+        "SELECT v.source_rel, v.command \
+         FROM verifications v \
+         LEFT JOIN entities e ON e.rel_path = v.source_rel \
+         WHERE v.source_rel LIKE ?1 ESCAPE '\\' \
+            OR COALESCE(e.stem, '') LIKE ?1 ESCAPE '\\' \
+            OR COALESCE(e.title, '') LIKE ?1 ESCAPE '\\'"
     } else {
         "SELECT source_rel, command FROM verifications"
     };
@@ -786,8 +826,10 @@ pub fn run_verification_tests(
     let mut passed = 0;
     let mut failed = 0;
     let started = Instant::now();
+    let total_budget = Duration::from_secs(INVARIANT_TOTAL_BUDGET_SECS);
     for (src, cmd) in rows {
-        if !dry_run && started.elapsed() > Duration::from_secs(INVARIANT_TOTAL_BUDGET_SECS) {
+        let elapsed = started.elapsed();
+        if !dry_run && elapsed >= total_budget {
             failed += 1;
             results.push(TestItem {
                 source: src,
@@ -815,7 +857,8 @@ pub fn run_verification_tests(
             continue;
         }
 
-        let (code, stdout, stderr) = run_invariant(&cmd, vault);
+        let remaining_budget = total_budget.saturating_sub(elapsed);
+        let (code, stdout, stderr) = run_invariant(&cmd, vault, remaining_budget);
         let ok = code == 0;
         if ok {
             passed += 1;
@@ -905,44 +948,204 @@ fn has_forbidden_redirection(unquoted: &str) -> bool {
     sanitized.contains('>')
 }
 
+fn strip_shell_comments(command: &str) -> String {
+    let mut out = String::with_capacity(command.len());
+    let mut quote: Option<char> = None;
+    for line in command.split_inclusive('\n') {
+        let mut prev_space = quote.is_none();
+        let mut chars = line.char_indices().peekable();
+        let mut cut = line.len();
+        while let Some((idx, c)) = chars.next() {
+            match quote {
+                Some('\'') => {
+                    if c == '\'' {
+                        quote = None;
+                    }
+                    prev_space = false;
+                }
+                Some('"') => {
+                    if c == '\\' {
+                        let _ = chars.next();
+                    } else if c == '"' {
+                        quote = None;
+                    }
+                    prev_space = false;
+                }
+                _ => {
+                    if c == '\\' {
+                        let _ = chars.next();
+                        prev_space = false;
+                    } else if c == '\'' || c == '"' {
+                        quote = Some(c);
+                        prev_space = false;
+                    } else if c == '#' && prev_space {
+                        cut = idx;
+                        break;
+                    } else {
+                        prev_space = c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(');
+                    }
+                }
+            }
+        }
+        out.push_str(&line[..cut]);
+        if cut < line.len() && line.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Splits shell script into simple command word vectors, unquoting interior
+/// single/double quotes and backslash escapes so obfuscated commands like `r""m`
+/// or `"-delete"` are normalized identically to bash word expansion.
+fn split_shell_commands(active: &str) -> Vec<Vec<String>> {
+    let mut commands: Vec<Vec<String>> = Vec::new();
+    let mut current_cmd: Vec<String> = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut quote: Option<char> = None;
+    let mut paren_quotes: Vec<Option<char>> = Vec::new();
+    let mut chars = active.chars().peekable();
+
+    let flush_word = |word: &mut String, in_word: &mut bool, cmd: &mut Vec<String>| {
+        if *in_word {
+            cmd.push(std::mem::take(word));
+            *in_word = false;
+        }
+    };
+    let flush_cmd = |cmd: &mut Vec<String>, cmds: &mut Vec<Vec<String>>| {
+        if !cmd.is_empty() {
+            cmds.push(std::mem::take(cmd));
+        }
+    };
+
+    while let Some(c) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if c == '\'' {
+                    quote = None;
+                } else {
+                    word.push(c);
+                }
+            }
+            Some('"') => {
+                if c == '\\' {
+                    if let Some(next) = chars.next() {
+                        word.push(next);
+                    }
+                } else if c == '"' {
+                    quote = None;
+                } else if c == '$' && chars.peek() == Some(&'(') {
+                    chars.next();
+                    paren_quotes.push(Some('"'));
+                    quote = None;
+                    flush_word(&mut word, &mut in_word, &mut current_cmd);
+                    flush_cmd(&mut current_cmd, &mut commands);
+                } else if c == '`' {
+                    flush_word(&mut word, &mut in_word, &mut current_cmd);
+                    flush_cmd(&mut current_cmd, &mut commands);
+                } else {
+                    word.push(c);
+                }
+            }
+            _ => {
+                if c == '\\' {
+                    in_word = true;
+                    if let Some(next) = chars.next() {
+                        word.push(next);
+                    }
+                } else if c == '\'' || c == '"' {
+                    in_word = true;
+                    quote = Some(c);
+                } else if c == '$' && chars.peek() == Some(&'(') {
+                    chars.next();
+                    paren_quotes.push(None);
+                    flush_word(&mut word, &mut in_word, &mut current_cmd);
+                    flush_cmd(&mut current_cmd, &mut commands);
+                } else if c == '(' {
+                    paren_quotes.push(None);
+                    flush_word(&mut word, &mut in_word, &mut current_cmd);
+                    flush_cmd(&mut current_cmd, &mut commands);
+                } else if c == ')' {
+                    flush_word(&mut word, &mut in_word, &mut current_cmd);
+                    flush_cmd(&mut current_cmd, &mut commands);
+                    if let Some(saved) = paren_quotes.pop() {
+                        quote = saved;
+                    }
+                } else if matches!(c, ';' | '|' | '&' | '`' | '\n' | '{' | '}') {
+                    flush_word(&mut word, &mut in_word, &mut current_cmd);
+                    flush_cmd(&mut current_cmd, &mut commands);
+                } else if c.is_whitespace() {
+                    flush_word(&mut word, &mut in_word, &mut current_cmd);
+                } else {
+                    in_word = true;
+                    word.push(c);
+                }
+            }
+        }
+    }
+    flush_word(&mut word, &mut in_word, &mut current_cmd);
+    flush_cmd(&mut current_cmd, &mut commands);
+    commands
+}
+
+fn is_dangerous_tee(args: &[String]) -> bool {
+    let mut after_dd = false;
+    let mut operands: Vec<&str> = Vec::new();
+    for arg in args {
+        if !after_dd && arg == "--" {
+            after_dd = true;
+            continue;
+        }
+        if !after_dd && arg.starts_with('-') && arg != "-" {
+            continue;
+        }
+        operands.push(arg.as_str());
+    }
+    operands.is_empty() || operands.iter().any(|op| *op != "/dev/null")
+}
+
 /// Security gate for invariant assertion commands.
 /// Rejects dangerous, destructive, or system-modifying operations before bash execution.
 fn is_dangerous_invariant_command(command: &str) -> bool {
-    let unquoted = strip_shell_quotes(command);
+    let active = strip_shell_comments(command);
+    let unquoted = strip_shell_quotes(&active);
     if has_forbidden_redirection(&unquoted) {
         return true;
     }
-    if command.contains(":(){ :|:& };:") || command.contains(":(){:|:&};:") {
+    if active.contains(":(){ :|:& };:") || active.contains(":(){:|:&};:") {
         return true;
     }
 
-    let lower = command.to_lowercase();
-    let unquoted_lower = unquoted.to_lowercase();
+    let lower = active.to_lowercase();
     if lower.contains("dd if=") || lower.contains("mkfs") {
         return true;
     }
 
-    let is_boundary = |c: char| {
-        c.is_whitespace()
-            || matches!(
-                c,
-                ';' | '|' | '&' | '(' | ')' | '`' | '$' | '<' | '{' | '}' | ','
-            )
-    };
-    for token in lower.split(is_boundary) {
-        let trimmed = token.trim_matches(|c: char| matches!(c, '"' | '\'' | '\\'));
-        let base = trimmed.rsplit('/').next().unwrap_or(trimmed);
-        match base {
-            "rm" | "rmdir" | "shred" | "unlink" | "reboot" | "shutdown" | "passwd" | "poweroff"
-            | "halt" => return true,
-            "init" if lower.contains("init 0") || lower.contains("init 6") => return true,
-            "find" if unquoted_lower.contains("-delete") => return true,
-            "tee" if !unquoted_lower.contains("tee /dev/null") => return true,
-            _ => {}
+    for words in split_shell_commands(&active) {
+        for (idx, word) in words.iter().enumerate() {
+            let low = word.to_ascii_lowercase();
+            let base = low.rsplit('/').next().unwrap_or(low.as_str());
+            let rest = &words[idx + 1..];
+            match base {
+                "rm" | "rmdir" | "shred" | "unlink" | "reboot" | "shutdown" | "passwd"
+                | "poweroff" | "halt" => return true,
+                "mkfs" => return true,
+                "dd" if rest
+                    .iter()
+                    .any(|a| a.to_ascii_lowercase().starts_with("of=")) =>
+                {
+                    return true
+                }
+                "init" if rest.iter().any(|a| a == "0" || a == "6") => return true,
+                "find" if rest.iter().any(|a| a.eq_ignore_ascii_case("-delete")) => return true,
+                "tee" if is_dangerous_tee(rest) => return true,
+                _ => {}
+            }
         }
     }
 
-    lower.contains("rm -rf") || lower.contains("rm -r") || lower.contains("rm -f")
+    false
 }
 
 /// Environment variables an invariant keeps under `AKATSUKI_INVARIANT_ENV=clean`.
@@ -1035,11 +1238,20 @@ fn drain_capped<R: std::io::Read + Send + 'static>(pipe: Option<R>) -> Option<Ca
 }
 
 /// SIGKILLs the whole process group led by `pgid` (reaping background stragglers
-/// such as `(sleep 30 &)`; ESRCH on an empty group is ignored).
+/// such as `(sleep 30 &)`; ESRCH on an empty group is ignored). Must only be
+/// called BEFORE `child.wait()` so the PGID cannot be reused by another process.
 fn reap_group(pgid: u32) {
-    let _ = Command::new("kill")
+    let kill_bin = ["/bin/kill", "/usr/bin/kill"]
+        .into_iter()
+        .find(|p| Path::new(p).exists())
+        .unwrap_or("kill");
+    let _ = Command::new(kill_bin)
         .arg("-KILL")
+        .arg("--")
         .arg(format!("-{pgid}"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status();
 }
 
@@ -1054,9 +1266,10 @@ fn received(pipe: Option<CappedPipe>, wait: Duration) -> Vec<u8> {
         .unwrap_or_default()
 }
 
-/// Executes one invariant under a hard ceiling. A wedged assertion (`nc -z`, an
-/// unbounded `curl`) must never stall the caller, let alone the MCP request loop.
-fn run_invariant(command: &str, cwd: &Path) -> (i32, String, String) {
+/// Executes one invariant under a hard ceiling clamped to `remaining_budget`.
+/// A wedged assertion (`nc -z`, an unbounded `curl`) must never stall the caller,
+/// let alone the MCP request loop.
+fn run_invariant(command: &str, cwd: &Path, remaining_budget: Duration) -> (i32, String, String) {
     if is_dangerous_invariant_command(command) {
         return (
             1,
@@ -1069,7 +1282,7 @@ fn run_invariant(command: &str, cwd: &Path) -> (i32, String, String) {
         Err(e) => return (1, String::new(), format!("{e:#}")),
     };
     let timeout = match invariant_timeout() {
-        Ok(timeout) => timeout,
+        Ok(timeout) => timeout.min(remaining_budget.max(Duration::from_secs(1))),
         Err(e) => return (1, String::new(), format!("{e:#}")),
     };
 
@@ -1110,7 +1323,6 @@ fn run_invariant(command: &str, cwd: &Path) -> (i32, String, String) {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    reap_group(pgid);
 
     let drain_wait = if timed_out {
         Duration::from_millis(100)
